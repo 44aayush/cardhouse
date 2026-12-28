@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from datetime import date
 import html
@@ -137,17 +138,64 @@ def _waived_controls_for_exc(register: Register, exc: Exc, asset_id: str) -> lis
     return list(exc.waives)
 
 
-def _repair_phrase(repair: tuple[tuple[str, ...], ...], clean: Callable[[str], str]) -> str:
+def _needs_fix_reason_text(r: Reason, obj_asset: str, clean: Callable[[str], str]) -> str:
+    ctrl_name = (
+        clean(r.pair[0])
+        if not obj_asset or r.pair[1] == obj_asset
+        else f"{clean(r.pair[0])}@{clean(r.pair[1])}"
+    )
+    if r.kind == "failed":
+        why = "it is failed"
+    elif r.kind == "planned":
+        why = "it is planned"
+    elif r.kind == "not_started":
+        why = f"it does not start until {clean(r.detail)}"
+    elif r.kind == "retired":
+        why = f"it retired on {clean(r.detail)}"
+    else:
+        why = "it is not in place"
+    return f"getting {ctrl_name} working again: {why}"
+
+
+def _repair_phrase(
+    repair: tuple[tuple[str, ...], ...],
+    clean: Callable[[str], str],
+    *,
+    needs_fix: tuple[tuple[str, tuple[Reason, ...]], ...] = (),
+    asset_id: str = "",
+) -> str:
     if not repair:
         return ""
+    fix_map = dict(needs_fix)
     opts: list[str] = []
     for group in repair:
-        joined = " and ".join(clean(eid) for eid in group)
+        items: list[str] = []
+        for eid in group:
+            rs = fix_map.get(eid)
+            if rs:
+                reasons_text = "; ".join(_needs_fix_reason_text(r, asset_id, clean) for r in rs)
+                items.append(f"{clean(eid)} (this means {reasons_text})")
+            else:
+                items.append(clean(eid))
+        joined = " and ".join(items)
         if len(repair) > 1 and len(group) > 1:
             opts.append(f"({joined})")
         else:
             opts.append(joined)
     return f"To restore it, close {' or '.join(opts)}."
+
+
+def _is_open_lapsed(exc: Exc, as_of: date) -> bool:
+    return (
+        exc.expires is not None
+        and exc.expires < as_of
+        and (exc.closed is None or exc.closed > as_of)
+    )
+
+
+def _exc_verdict_text(exc: Exc, verdict: str, as_of: date) -> str:
+    base = VERDICT_WORDS[verdict]
+    return f"{base}, approval lapsed" if _is_open_lapsed(exc, as_of) else base
 
 
 def _involved_exceptions(breaking: tuple[tuple[str, ...], ...]) -> list[str]:
@@ -163,6 +211,8 @@ def _involved_exceptions(breaking: tuple[tuple[str, ...], ...]) -> list[str]:
 
 def _headline_lines(analysis: Analysis) -> list[str]:
     total = len(analysis.objective_verdicts)
+    if total == 0:
+        return ["No protections are defined, so only the exceptions themselves were checked."]
     open_count = len(analysis.exception_verdicts)
     ch001 = [f for f in analysis.findings if f.code == "CH001"]
     ch009 = [f for f in analysis.findings if f.code == "CH009"]
@@ -256,24 +306,109 @@ def _coming_up_items(
                 )
                 items.append((ch.date, 1, f"{obj_id}@{asset_id}", txt))
 
-        for exc_id, bv, av in ch.exception_changes:
+        for exc_id, asset_id, bv, av in ch.exception_changes:
             if bv != "none" and av != "none" and VERDICT_ORDER[av] < VERDICT_ORDER[bv]:
                 exc_str = _exc_label(register, exc_id, clean)
+                asset_str = _asset_label(register, asset_id, clean)
                 txt = (
-                    f"{ch.date.isoformat()}: {exc_str} worsens from "
+                    f"{ch.date.isoformat()}: {exc_str} on {asset_str} worsens from "
                     f"{VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} ({events_str})."
                 )
-                items.append((ch.date, 2, exc_id, txt))
+                items.append((ch.date, 2, f"{exc_id}@{asset_id}", txt))
             elif bv == "none" and av in ("void", "circular"):
                 exc_str = _exc_label(register, exc_id, clean)
+                asset_str = _asset_label(register, asset_id, clean)
                 txt = (
-                    f"{ch.date.isoformat()}: {exc_str} starts with "
+                    f"{ch.date.isoformat()}: {exc_str} on {asset_str} starts with "
                     f"{VERDICT_WORDS[av]} ({events_str})."
                 )
-                items.append((ch.date, 2, exc_id, txt))
+                items.append((ch.date, 2, f"{exc_id}@{asset_id}", txt))
 
     items.sort(key=lambda row: (row[0], row[1], row[2]))
     return [(dt, txt) for dt, _, _, txt in items]
+
+
+def _leaning_offers_by_pair(
+    state: State, register: Register, obj_id: str, asset_id: str
+) -> dict[Pair, list[tuple[str, str]]]:
+    """Find (exc_id, waived_ctrl_label) pairs offering each direct pair in the cone."""
+    obj = register.objectives[obj_id]
+    offers: dict[Pair, list[tuple[str, str]]] = {}
+    seen_offers: set[tuple[Pair, str, str]] = set()
+    visited: set[Pair] = set()
+    q: deque[Pair] = deque()
+
+    for r in refs(obj.requires):
+        p = (r.control, r.asset if r.asset is not None else asset_id)
+        if state.waivers(p) and state.effective(p) and p not in visited:
+            visited.add(p)
+            q.append(p)
+
+    while q:
+        wp = q.popleft()
+        waived_name = wp[0] if wp[1] == asset_id else f"{wp[0]}@{wp[1]}"
+        for exc in state.waivers(wp):
+            if exc.compensated_by is None:
+                continue
+            for r in refs(exc.compensated_by):
+                np = (r.control, r.asset if r.asset is not None else wp[1])
+                if state.direct(np):
+                    key = (np, exc.id, waived_name)
+                    if key not in seen_offers:
+                        seen_offers.add(key)
+                        offers.setdefault(np, []).append((exc.id, waived_name))
+                elif state.waivers(np) and state.effective(np) and np not in visited:
+                    visited.add(np)
+                    q.append(np)
+    return offers
+
+
+def _leaning_lines(
+    analysis: Analysis, register: Register, clean: Callable[[str], str]
+) -> list[str]:
+    lines: list[str] = []
+    for f in analysis.findings:
+        if f.code != "CH010":
+            continue
+        obj_id = f.detail["objective"]
+        asset_id = f.detail["asset"]
+        standing: tuple[Pair, ...] = f.detail["standing"]
+        double_counted: tuple[Pair, ...] = f.detail["double_counted"]
+        certain: bool = f.detail["certain"]
+
+        standing_str = ", ".join(
+            clean(p[0]) if p[1] == asset_id else f"{clean(p[0])}@{clean(p[1])}"
+            for p in standing
+        )
+        obj_str = _obj_label(register, obj_id, clean)
+        asset_str = _asset_label(register, asset_id, clean)
+        msg = f"{obj_str} on {asset_str}: still holds, but only through {standing_str}."
+
+        if double_counted:
+            offers_map = _leaning_offers_by_pair(analysis.state, register, obj_id, asset_id)
+            dc_sentences: list[str] = []
+            for dc_pair in double_counted:
+                dc_name = (
+                    clean(dc_pair[0])
+                    if dc_pair[1] == asset_id
+                    else f"{clean(dc_pair[0])}@{clean(dc_pair[1])}"
+                )
+                verb = "is counted twice" if certain else "may be counted twice"
+                offer_list = [
+                    f"{clean(eid)} also offers it in place of {clean(w_name)}"
+                    for eid, w_name in offers_map.get(dc_pair, ())
+                ]
+                if offer_list:
+                    dc_sentences.append(
+                        f"{dc_name} {verb}: this protection already needs it, and {'; '.join(offer_list)}."
+                    )
+                else:
+                    dc_sentences.append(
+                        f"{dc_name} {verb}: this protection already needs it."
+                    )
+            msg += " " + " ".join(dc_sentences)
+        lines.append(msg)
+    return lines
 
 
 def _chained_line(path: dict[str, Any], register: Register, clean: Callable[[str], str]) -> str:
@@ -449,7 +584,7 @@ def render_text(analysis: Analysis, register: Register) -> str:
                 if b.joint:
                     out.append(
                         _wrap_line(
-                            "No single exception does this. Each one is fine alone:",
+                            "No single exception does this. It takes these together:",
                             indent="  ",
                             subsequent_indent="  ",
                         )
@@ -483,7 +618,7 @@ def render_text(analysis: Analysis, register: Register) -> str:
                             vouch = f"They vouch for each other in a circle: {names}."
                         out.append(_wrap_line(vouch, indent="  ", subsequent_indent="  "))
 
-                rep = _repair_phrase(b.repair, clean)
+                rep = _repair_phrase(b.repair, clean, needs_fix=b.needs_fix, asset_id=asset_id)
                 if rep:
                     out.append(_wrap_line(rep, indent="  ", subsequent_indent="  "))
                 if b.truncated:
@@ -515,6 +650,13 @@ def render_text(analysis: Analysis, register: Register) -> str:
                         subsequent_indent="  ",
                     )
                 )
+
+    leaning_lines = _leaning_lines(analysis, register, clean)
+    if leaning_lines:
+        out.append("")
+        out.append("Held up by substitutes")
+        for line in leaning_lines:
+            out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
 
     coming = _coming_up_items(analysis, register, clean)
     if coming:
@@ -571,7 +713,7 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
                 out.append(f"- No exception is to blame: {missing_text}.")
             else:
                 if b.joint:
-                    out.append("- No single exception does this. Each one is fine alone:")
+                    out.append("- No single exception does this. It takes these together:")
                 else:
                     singles = [g[0] for g in b.breaking if len(g) == 1]
                     if len(singles) == 1:
@@ -597,7 +739,7 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
                         else:
                             names = ", ".join(clean(c) for c in circle)
                             out.append(f"- They vouch for each other in a circle: {names}.")
-                rep = _repair_phrase(b.repair, clean)
+                rep = _repair_phrase(b.repair, clean, needs_fix=b.needs_fix, asset_id=asset_id)
                 if rep:
                     out.append(f"- {rep}")
                 if b.truncated:
@@ -615,6 +757,12 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
         for f in ch004:
             for path in f.detail["chains"]:
                 out.append(f"- {_chained_line(path, register, clean)}")
+
+    leaning_lines = _leaning_lines(analysis, register, clean)
+    if leaning_lines:
+        out.extend(["", "## Held up by substitutes"])
+        for line in leaning_lines:
+            out.append(f"- {line}")
 
     coming = _coming_up_items(analysis, register, clean)
     if coming:
@@ -722,6 +870,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
         "  padding: 0.65rem;",
         "}",
         ".relies { margin-top: 0.4rem; font-weight: 600; }",
+        ".nowrap { white-space: nowrap; }",
         ".table-wrap { overflow-x: auto; }",
         "table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }",
         "th, td {",
@@ -773,7 +922,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
                 parts.append(f"<p>No exception is to blame: {missing_text}.</p>")
             else:
                 if b.joint:
-                    parts.append("<p>No single exception does this. Each one is fine alone:</p>")
+                    parts.append("<p>No single exception does this. It takes these together:</p>")
                 else:
                     singles = [g[0] for g in b.breaking if len(g) == 1]
                     if len(singles) == 1:
@@ -793,11 +942,15 @@ def render_html(analysis: Analysis, register: Register) -> str:
                     waived = _waived_controls_for_exc(register, exc, asset_id)
                     waived_str = ", ".join(_ctrl_label(register, c, clean) for c in waived)
                     if exc.compensated_by is None:
-                        relies_str = "no compensating safeguard"
+                        relies_html = "&rarr; relies on nothing, the risk was accepted"
                     else:
-                        relies_str = _render_expr_plain(exc.compensated_by, register, clean)
+                        relies_html = (
+                            f"&rarr; relies on {_render_expr_plain(exc.compensated_by, register, clean)}"
+                        )
                     ev = analysis.exception_verdicts.get(eid)
-                    verdict_word = VERDICT_WORDS[ev.verdict] if ev else ""
+                    verdict_word = (
+                        _exc_verdict_text(exc, ev.verdict, analysis.as_of) if ev else ""
+                    )
                     parts.append('<div class="exc-card">')
                     parts.append(
                         f"<div><strong>{_exc_label(register, eid, clean)}</strong>"
@@ -809,7 +962,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
                         f"{exc.approved.isoformat()}</div>"
                     )
                     parts.append(f"<div>Sets aside {waived_str}</div>")
-                    parts.append(f'<div class="relies">&rarr; relies on {relies_str}</div>')
+                    parts.append(f'<div class="relies">{relies_html}</div>')
                     parts.append("</div>")
                 parts.append("</div>")
 
@@ -825,7 +978,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
                             names = ", ".join(clean(c) for c in circle)
                             parts.append(f"<p>They vouch for each other in a circle: {names}.</p>")
 
-                rep = _repair_phrase(b.repair, clean)
+                rep = _repair_phrase(b.repair, clean, needs_fix=b.needs_fix, asset_id=asset_id)
                 if rep:
                     parts.append(f"<p><strong>{rep}</strong></p>")
                 if b.truncated:
@@ -846,6 +999,13 @@ def render_html(analysis: Analysis, register: Register) -> str:
         for f in ch004:
             for path in f.detail["chains"]:
                 parts.append(f"<li>{_chained_line(path, register, clean)}</li>")
+        parts.append("</ul></section>")
+
+    leaning_lines = _leaning_lines(analysis, register, clean)
+    if leaning_lines:
+        parts.append("<section><h2>Held up by substitutes</h2><ul>")
+        for line in leaning_lines:
+            parts.append(f"<li>{line}</li>")
         parts.append("</ul></section>")
 
     coming = _coming_up_items(analysis, register, clean)
@@ -878,7 +1038,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
     for exc in register.exceptions.values():
         ev = analysis.exception_verdicts.get(exc.id)
         if ev is not None:
-            verdict_text = VERDICT_WORDS[ev.verdict]
+            verdict_text = _exc_verdict_text(exc, ev.verdict, analysis.as_of)
             why_phrases: list[str] = []
             seen_why: set[str] = set()
             for rs in ev.reasons.values():
@@ -901,10 +1061,10 @@ def render_html(analysis: Analysis, register: Register) -> str:
         owner_text = clean(exc.owner) if exc.owner else ""
         parts.append(
             "<tr>"
-            f"<td>{clean(exc.id)}</td>"
+            f'<td class="nowrap">{clean(exc.id)}</td>'
             f"<td>{clean(exc.title)}</td>"
             f"<td>{owner_text}</td>"
-            f"<td>{expiry_text}</td>"
+            f'<td class="nowrap">{expiry_text}</td>'
             f"<td>{clean(verdict_text)}</td>"
             f"<td>{why_text}</td>"
             "</tr>"
@@ -967,6 +1127,10 @@ def render_json(analysis: Analysis, register: Register) -> str:
                 "truncated": b.truncated,
                 "breaking": [list(g) for g in b.breaking],
                 "repair": [list(g) for g in b.repair],
+                "needs_fix": {
+                    eid: [_reason_dict(register, r) for r in rs]
+                    for eid, rs in b.needs_fix
+                },
                 "given_up_by": list(given_up_by(register, b)),
             }
         objectives_out.append(
@@ -1000,7 +1164,8 @@ def render_json(analysis: Analysis, register: Register) -> str:
                 "closed": exc.closed.isoformat() if exc.closed is not None else None,
                 "ticket": exc.ticket,
                 "verdict": ev.verdict,
-                "verdict_label": VERDICT_WORDS[ev.verdict],
+                "verdict_label": _exc_verdict_text(exc, ev.verdict, analysis.as_of),
+                "lapsed": _is_open_lapsed(exc, analysis.as_of),
                 "by_asset": dict(ev.by_asset),
                 "reasons": {
                     a: [_reason_dict(register, r) for r in rs] for a, rs in ev.reasons.items()
@@ -1031,8 +1196,8 @@ def render_json(analysis: Analysis, register: Register) -> str:
                 for o, a, bv, av in ch.objective_changes
             ],
             "exception_changes": [
-                {"exception": eid, "before": bv, "after": av}
-                for eid, bv, av in ch.exception_changes
+                {"exception": eid, "asset": aid, "before": bv, "after": av}
+                for eid, aid, bv, av in ch.exception_changes
             ],
         }
         for ch in analysis.timeline
@@ -1103,13 +1268,15 @@ def render_comparison(
             "worse": [
                 {
                     "exception": exc_id,
+                    "asset": asset_id,
+                    "asset_title": after.assets[asset_id].title,
                     "title": after.exceptions[exc_id].title,
                     "owner": after.exceptions[exc_id].owner,
                     "before": bv,
                     "after": av,
                     "date": dt.isoformat(),
                 }
-                for exc_id, bv, av, dt in comparison.worse
+                for exc_id, asset_id, bv, av, dt in comparison.worse
             ],
             "new": [
                 {
@@ -1130,6 +1297,16 @@ def render_comparison(
                 }
                 for obj_id, asset_id in comparison.fixed
             ],
+            "dropped": [
+                {
+                    "objective": obj_id,
+                    "title": before.objectives[obj_id].title,
+                    "asset": asset_id,
+                    "asset_title": before.assets[asset_id].title,
+                }
+                for obj_id, asset_id in comparison.dropped
+            ],
+            "redefined": list(comparison.redefined),
         }
         return json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
 
@@ -1187,13 +1364,20 @@ def render_comparison(
     if comparison.worse:
         out.append("")
         out.append("## Existing exceptions affected" if is_md else "Existing exceptions affected")
-        for exc_id, bv, av, dt in comparison.worse:
+        for exc_id, asset_id, bv, av, dt in comparison.worse:
             exc = after.exceptions[exc_id]
             owner = clean(exc.owner) if exc.owner else "unassigned"
-            line = (
-                f"{_exc_label(after, exc_id, clean)} (owner: {owner}): changes from "
-                f"{VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} on {dt.isoformat()}."
-            )
+            asset_str = _asset_label(after, asset_id, clean)
+            if bv == "none":
+                line = (
+                    f"{_exc_label(after, exc_id, clean)} on {asset_str} (owner: {owner}): "
+                    f"becomes {VERDICT_WORDS[av]} on {dt.isoformat()} (was not open before)."
+                )
+            else:
+                line = (
+                    f"{_exc_label(after, exc_id, clean)} on {asset_str} (owner: {owner}): "
+                    f"changes from {VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} on {dt.isoformat()}."
+                )
             _emit(line, "worse")
 
     if comparison.new:
@@ -1207,6 +1391,23 @@ def render_comparison(
                 f"from {dt.isoformat()}."
             )
             _emit(line, "new")
+
+    if comparison.dropped:
+        out.append("")
+        out.append("## Dropped protections" if is_md else "Dropped protections")
+        for obj_id, asset_id in comparison.dropped:
+            obj_str = _obj_label(before, obj_id, clean)
+            asset_str = _asset_label(before, asset_id, clean)
+            _emit(f"{obj_str} no longer covers {asset_str}.", "dropped")
+
+    if comparison.redefined:
+        out.append("")
+        out.append("## Changed definitions" if is_md else "Changed definitions")
+        for item_id in comparison.redefined:
+            if item_id in after.objectives:
+                _emit(f"Protection {_obj_label(after, item_id, clean)} definition changed.", "redefined")
+            if item_id in after.controls:
+                _emit(f"Control {_ctrl_label(after, item_id, clean)} definition changed.", "redefined")
 
     if comparison.fixed:
         out.append("")
@@ -1309,7 +1510,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
         out.append("")
         if ev is not None:
             add_line(
-                f"Status on {analysis.as_of.isoformat()}: {VERDICT_WORDS[ev.verdict]}",
+                f"Status on {analysis.as_of.isoformat()}: {_exc_verdict_text(exc, ev.verdict, analysis.as_of)}",
                 subsequent_indent="  ",
             )
             out.append("Chain of reliance:")
@@ -1383,9 +1584,9 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
 
         first_change = None
         for ch in analysis.timeline:
-            for eid, bv, av in ch.exception_changes:
+            for eid, aid, bv, av in ch.exception_changes:
                 if eid == exc.id:
-                    first_change = (ch.date, bv, av, ch.events)
+                    first_change = (ch.date, aid, bv, av, ch.events)
                     break
             if first_change is not None:
                 break
@@ -1395,11 +1596,14 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
         if first_change is None:
             add_line(f"No verdict change in the next {analysis.horizon_days} days.", indent="- ")
         else:
-            dt, bv, av, events = first_change
+            dt, aid, bv, av, events = first_change
             bv_w = "not open" if bv == "none" else VERDICT_WORDS[bv]
             av_w = "closed or expired" if av == "none" else VERDICT_WORDS[av]
             ev_text = "; ".join(clean(e) for e in events)
-            add_line(f"{dt.isoformat()}: changes from {bv_w} to {av_w} ({ev_text}).", indent="- ")
+            add_line(
+                f"{dt.isoformat()}: {_asset_label(register, aid, clean)} changes from {bv_w} to {av_w} ({ev_text}).",
+                indent="- ",
+            )
 
     elif target_id in register.controls:
         ctrl = register.controls[target_id]
@@ -1412,7 +1616,11 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
         if ctrl.verified is not None:
             ver_line = f"Last verified: {ctrl.verified.isoformat()}"
             if ctrl.verify_every_days is not None:
-                ver_line += f" (every {ctrl.verify_every_days} days)"
+                try:
+                    days_txt = str(ctrl.verify_every_days)
+                except ValueError:
+                    days_txt = f"<{ctrl.verify_every_days.bit_length()}-bit>"
+                ver_line += f" (every {days_txt} days)"
             add_line(ver_line, subsequent_indent="  ")
         applies_str = ", ".join(_asset_label(register, a, clean) for a in sorted(ctrl.applies_to))
         add_line(f"Applies to: {applies_str}", subsequent_indent="  ")
@@ -1494,7 +1702,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
                     else:
                         involved = ", ".join(_exc_label(register, eid, clean) for eid in _involved_exceptions(b.breaking))
                         add_line(f"Broken by: {involved}.", indent="  ")
-                    rep = _repair_phrase(b.repair, clean)
+                    rep = _repair_phrase(b.repair, clean, needs_fix=b.needs_fix, asset_id=ov.asset)
                     if rep:
                         add_line(rep, indent="  ")
 

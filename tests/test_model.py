@@ -381,3 +381,225 @@ exceptions:
     bad_prop.write_text("assets:\n  - id: a2\nexceptions: []\n", encoding="utf-8")
     with pytest.raises(RegisterError):
         load_exceptions(bad_prop, reg)
+
+
+def test_loader_rejects_anchors_aliases_and_constructor_errors(tmp_path: Path):
+    for idx, content in enumerate(
+        [
+            "&a [*a]\n",
+            "version: 1\nassets:\n  - id: &aid a1\ncontrols:\n  - id: *aid\n",
+            "!!bool foo\n",
+            "!!int ''\n",
+            "!!float ''\n",
+            "!!timestamp foo\n",
+        ]
+    ):
+        p = tmp_path / f"bad_{idx}.yaml"
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(RegisterError) as info:
+            load([p])
+        assert str(p) in str(info.value)
+
+
+def test_huge_ints_bounded_safe_repr_and_expr_node_limit():
+    huge_hex = "0x" + ("f" * 6000)
+    huge_int = int(huge_hex, 16)
+
+    with pytest.raises(RegisterError) as info_v:
+        parse([("v.yaml", {"version": huge_int})])
+    assert len(info_v.value.problems[0]) < 150
+
+    with pytest.raises(RegisterError) as info_al:
+        parse_expr({"at_least": huge_int, "of": ["C1"]})
+    assert len(info_al.value.problems[0]) < 150
+
+    with pytest.raises(RegisterError) as info_ved_neg:
+        parse(
+            [
+                (
+                    "ved.yaml",
+                    {
+                        "version": 1,
+                        "assets": [{"id": "a1"}],
+                        "controls": [
+                            {
+                                "id": "C1",
+                                "verified": "2026-01-01",
+                                "verify_every_days": -huge_int,
+                            }
+                        ],
+                    },
+                )
+            ]
+        )
+    assert len(info_ved_neg.value.problems[0]) < 150
+
+    # Positive huge int in verify_every_days is accepted cleanly without repr crash.
+    r_pos = parse(
+        [
+            (
+                "ved_ok.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [
+                        {
+                            "id": "C1",
+                            "verified": "2026-01-01",
+                            "verify_every_days": huge_int,
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    assert r_pos.controls["C1"].verify_every_days == huge_int
+
+    # parse_expr stops at 10,000 nodes (cyclic and huge trees)
+    cyclic: list = []
+    cyclic.append(cyclic)
+    with pytest.raises(RegisterError):
+        parse_expr(cyclic)
+
+    too_big: object = "C1"
+    for _ in range(10005):
+        too_big = {"all": [too_big]}
+    with pytest.raises(RegisterError):
+        parse_expr(too_big)
+
+
+def test_surrogates_and_max_file_size_rejected(tmp_path: Path):
+    # Surrogates in ids and text fields via JSON and direct parse()
+    sur_json = tmp_path / "sur.json"
+    sur_json.write_text(
+        '{"version": 1, "assets": [{"id": "a\\ud800", "title": "bad\\ud800"}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(RegisterError):
+        load([sur_json])
+
+    with pytest.raises(RegisterError):
+        parse(
+            [
+                (
+                    "sur.yaml",
+                    {
+                        "version": 1,
+                        "assets": [{"id": "a1", "title": "t\ud800"}],
+                        "controls": [{"id": "C1", "title": "c\udfff"}],
+                        "objectives": [
+                            {
+                                "id": "O1",
+                                "applies_to": ["a1"],
+                                "requires": "C1",
+                                "refs": ["r\ud800"],
+                            }
+                        ],
+                        "exceptions": [
+                            {
+                                "id": "EX1",
+                                "waives": "C1",
+                                "scope": ["a1"],
+                                "owner": "o\ud800",
+                                "approved": "2026-01-01",
+                            }
+                        ],
+                    },
+                )
+            ]
+        )
+
+    # Files larger than 20 MB are refused
+    big = tmp_path / "big.yaml"
+    with big.open("wb") as fh:
+        fh.seek(20 * 1024 * 1024)
+        fh.write(b" ")
+    with pytest.raises(RegisterError) as info_big:
+        load([big])
+    assert "too large" in str(info_big.value)
+
+
+def test_load_empty_and_no_objectives(tmp_path: Path):
+    with pytest.raises(RegisterError):
+        load([])
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(RegisterError) as info_empty:
+        load([empty_dir])
+    assert f"no register files (*.yaml, *.yml, *.json) in {empty_dir}" in str(info_empty.value)
+
+    sub_dir = tmp_path / "with_sub"
+    (sub_dir / "nested").mkdir(parents=True)
+    (sub_dir / "nested" / "reg.yaml").write_text("version: 1\n", encoding="utf-8")
+    with pytest.raises(RegisterError) as info_sub:
+        load([sub_dir])
+    msg = str(info_sub.value)
+    assert f"no register files (*.yaml, *.yml, *.json) in {sub_dir}" in msg
+    assert "subdirectories were not searched" in msg
+
+    # Register without objectives is allowed
+    reg = parse(
+        [
+            (
+                "no_obj.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}],
+                    "exceptions": [
+                        {"id": "EX1", "waives": "C1", "scope": ["a1"], "approved": "2026-01-01"}
+                    ],
+                },
+            )
+        ]
+    )
+    assert reg.objectives == {}
+
+
+def test_duplicate_controls_in_expression_list_rejected():
+    for bad_expr in [
+        ["C1", "C1"],
+        {"all": ["C1", "C1"]},
+        {"any": ["C1", "C1"]},
+        {"at_least": 1, "of": ["C1", "C1"]},
+        ["C1@a1", "C1@a1"],
+    ]:
+        with pytest.raises(RegisterError):
+            parse_expr(bad_expr)
+
+    # C1 and C1@a1 resolve to the same pair when evaluated on a1
+    with pytest.raises(RegisterError):
+        parse(
+            [
+                (
+                    "dup.yaml",
+                    {
+                        "version": 1,
+                        "assets": [{"id": "a1"}, {"id": "a2"}],
+                        "controls": [{"id": "C1"}],
+                        "objectives": [
+                            {"id": "O1", "applies_to": ["a1", "a2"], "requires": ["C1", "C1@a1"]}
+                        ],
+                    },
+                )
+            ]
+        )
+
+    # Same expression evaluated only on a2 is distinct (C1@a2 vs C1@a1)
+    ok = parse(
+        [
+            (
+                "ok.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}],
+                    "controls": [{"id": "C1"}],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a2"], "requires": ["C1", "C1@a1"]}
+                    ],
+                },
+            )
+        ]
+    )
+    assert "O1" in ok.objectives

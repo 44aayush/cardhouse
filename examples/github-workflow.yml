@@ -1,0 +1,28 @@
+# Copy to .github/workflows/ in the repository that holds your exception register.
+# Every pull request that changes the register shows what the change would break
+# on the summary page of its check, and fails if it breaks something.
+name: exception register
+on:
+  pull_request:
+    paths: ["register/**"]
+permissions:
+  contents: read
+env:
+  # Where to install cardhouse from: your fork or copy, pinned to a commit.
+  CARDHOUSE: git+https://github.com/YOUR-ORG/cardhouse@COMMIT
+jobs:
+  cardhouse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: new
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: old
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: What does this change break?
+        run: uvx --from "$CARDHOUSE" cardhouse diff old/register new/register --format markdown >> "$GITHUB_STEP_SUMMARY"

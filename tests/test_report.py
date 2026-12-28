@@ -27,12 +27,15 @@ def test_council_text_markdown_html_json_and_explain():
     txt = render_text(analysis, reg)
     assert "2 of 9 protections are gone once all 9 open exceptions are taken together." in txt
     assert "1 protection was given up knowingly (not counted above)." in txt
-    assert "No single exception does this. Each one is fine alone:" in txt
+    assert "No single exception does this. It takes these together:" in txt
     assert "They vouch for each other: EX-101 relies on what EX-114 sets aside, and the other way round." in txt
     assert "To restore it, close EX-101 or EX-114." in txt
     assert "To restore it, close EX-107 or EX-121." in txt
     assert "Resting on another exception" in txt
     assert "EX-109" in txt and "EX-118" in txt and "C-SEGMENT" in txt
+    assert "Held up by substitutes" in txt
+    assert "C-VPN is counted twice" in txt
+    assert "EX-119" in txt and "C-MFA" in txt
     assert "Coming up" in txt
     assert "2027-04-01" in txt and "O-ADMIN" in txt
     assert "Housekeeping" in txt
@@ -61,6 +64,10 @@ def test_council_text_markdown_html_json_and_explain():
     assert "circular" in html_out
     assert "safeguard missing" in html_out
     assert "risk accepted openly" in html_out
+    assert "stands, approval lapsed" in html_out
+    assert "Held up by substitutes" in html_out
+    assert 'class="nowrap">EX-101</td>' in html_out
+    assert 'class="nowrap">2027-02-10</td>' in html_out
 
     # JSON report
     json_out = render_json(analysis, reg)
@@ -207,3 +214,157 @@ def test_untrusted_string_injection_sanitized_in_all_formats():
     json_out = render_json(a, r)
     assert "café" in json_out
     assert re.search(r'"version": 1', json_out)
+
+
+def test_report_no_objectives_needs_fix_lapsed_html_and_comparison():
+    # Register without objectives
+    r_no_obj = parse(
+        [
+            (
+                "no_obj.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}],
+                    "exceptions": [
+                        {
+                            "id": "EX-1",
+                            "waives": "C1",
+                            "scope": ["a1"],
+                            "approved": "2026-01-01",
+                            "expires": "2026-02-01",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    a_no_obj = analyse(r_no_obj, date(2026, 3, 1))
+    expected_hl = "No protections are defined, so only the exceptions themselves were checked."
+    assert expected_hl in render_text(a_no_obj, r_no_obj)
+    assert expected_hl in render_markdown(a_no_obj, r_no_obj)
+    assert expected_hl in render_html(a_no_obj, r_no_obj)
+
+    # needs_fix in repair line + uncompensated arrow line in HTML + open lapsed verdict
+    r_fix = parse(
+        [
+            (
+                "fix.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [
+                        {"id": "C1"},
+                        {"id": "C2", "status": "failed"},
+                        {"id": "X"},
+                        {"id": "C3"},
+                    ],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a1"], "requires": "C2"},
+                        {"id": "O2", "applies_to": ["a1"], "requires": {"any": ["C1", "C3"]}},
+                    ],
+                    "exceptions": [
+                        {
+                            "id": "EX-1",
+                            "waives": ["C1", "C2"],
+                            "scope": ["a1"],
+                            "compensated_by": "X",
+                            "approved": "2026-01-01",
+                            "expires": "2026-02-01",
+                        },
+                        {
+                            "id": "EX-F",
+                            "waives": "X",
+                            "scope": ["a1"],
+                            "compensated_by": "C1",
+                            "approved": "2026-01-01",
+                        },
+                        {
+                            "id": "EX-OPEN",
+                            "waives": "C3",
+                            "scope": ["a1"],
+                            "approved": "2026-01-01",
+                        },
+                    ],
+                },
+            )
+        ]
+    )
+    a_fix = analyse(r_fix, date(2026, 3, 1))
+    txt_fix = render_text(a_fix, r_fix)
+    md_fix = render_markdown(a_fix, r_fix)
+    html_fix = render_html(a_fix, r_fix)
+    exp_fix = render_explain(a_fix, r_fix, "O1")
+    json_fix = json.loads(render_json(a_fix, r_fix))
+
+    phrase = "EX-1 (this means getting C2 working again: it is failed)"
+    assert phrase in " ".join(txt_fix.split())
+    assert phrase in md_fix
+    assert phrase in html_fix
+    assert phrase in " ".join(exp_fix.split())
+    assert "EX-1" in json_fix["objectives"][0]["blame"]["needs_fix"]
+    assert "circular, approval lapsed" in html_fix
+    assert "&rarr; relies on nothing, the risk was accepted" in html_fix
+
+    # Comparison rendering for worse (with asset & none), dropped, and redefined
+    before = parse(
+        [
+            (
+                "b.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}],
+                    "controls": [{"id": "C1"}, {"id": "C2", "until": "2026-03-10"}],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a1", "a2"], "requires": "C1", "severity": "high"}
+                    ],
+                    "exceptions": [
+                        {
+                            "id": "EX-1",
+                            "waives": "C1",
+                            "scope": ["a1"],
+                            "compensated_by": "C2",
+                            "approved": "2026-03-01",
+                            "expires": "2026-03-05",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    after = parse(
+        [
+            (
+                "a.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}],
+                    "controls": [{"id": "C1"}, {"id": "C2", "until": "2026-03-10"}],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a1"], "requires": "C1", "severity": "critical"}
+                    ],
+                    "exceptions": [
+                        {
+                            "id": "EX-1",
+                            "waives": "C1",
+                            "scope": ["a1"],
+                            "compensated_by": "C2",
+                            "approved": "2026-03-01",
+                            "expires": "2026-03-20",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    cmp = compare(before, after, date(2026, 3, 1), 30)
+    for fmt in ("text", "markdown"):
+        out = render_comparison(cmp, before, after, date(2026, 3, 1), 30, fmt)
+        assert "EX-1" in out and "a1" in out and "2026-03-10" in out
+        assert "Dropped protections" in out and "O1" in out and "a2" in out
+        assert "Changed definitions" in out
+    cmp_json = json.loads(render_comparison(cmp, before, after, date(2026, 3, 1), 30, "json"))
+    assert cmp_json["worse"][0]["asset"] == "a1"
+    assert cmp_json["worse"][0]["before"] == "none"
+    assert cmp_json["dropped"] == [{"objective": "O1", "title": "", "asset": "a2", "asset_title": ""}]
+    assert cmp_json["redefined"] == ["O1"]

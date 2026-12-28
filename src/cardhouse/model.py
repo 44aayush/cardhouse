@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_FILE_BYTES = 20 * 1024 * 1024
 
 _VALID_STATUSES = frozenset({"in_force", "failed", "planned"})
 _VALID_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
@@ -135,7 +136,7 @@ class Register:
         merged = dict(self.exceptions)
         for exc in extra:
             if exc.id in merged:
-                problems.append(f"duplicate exception id {exc.id!r}")
+                problems.append(f"duplicate exception id {_safe_repr(exc.id)}")
             else:
                 merged[exc.id] = exc
         if problems:
@@ -148,6 +149,31 @@ class Register:
         )
 
 
+def _has_surrogate(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _safe_repr(value: object, limit: int = 80) -> str:
+    """Return a bounded, never-raising representation safe for huge integers."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            text = repr(value)
+        except ValueError:
+            text = f"<int ({value.bit_length()} bits)>"
+    else:
+        try:
+            text = repr(value)
+        except Exception:
+            text = f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 def _is_valid_id(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -155,19 +181,20 @@ def _is_valid_id(value: object) -> bool:
         and not any(ch.isspace() for ch in value)
         and "@" not in value
         and value != "*"
+        and not _has_surrogate(value)
     )
 
 
 def _parse_ref_str(raw: str, ctx: str) -> Ref:
-    if not raw or any(ch.isspace() for ch in raw):
-        raise RegisterError([f"{ctx}: invalid control reference {raw!r}"])
+    if not raw or any(ch.isspace() for ch in raw) or _has_surrogate(raw):
+        raise RegisterError([f"{ctx}: invalid control reference {_safe_repr(raw)}"])
     if "@" in raw:
         parts = raw.split("@")
         if len(parts) != 2 or not _is_valid_id(parts[0]) or not _is_valid_id(parts[1]):
-            raise RegisterError([f"{ctx}: invalid control@asset reference {raw!r}"])
+            raise RegisterError([f"{ctx}: invalid control@asset reference {_safe_repr(raw)}"])
         return Ref(control=parts[0], asset=parts[1])
     if not _is_valid_id(raw):
-        raise RegisterError([f"{ctx}: invalid control reference {raw!r}"])
+        raise RegisterError([f"{ctx}: invalid control reference {_safe_repr(raw)}"])
     return Ref(control=raw, asset=None)
 
 
@@ -175,6 +202,7 @@ def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
     """Parse a raw YAML/JSON expression into a Ref or AtLeast AST."""
     work: list[tuple[str, Any]] = [("parse", raw)]
     results: list[Expr] = []
+    nodes = 0
 
     while work:
         op, payload = work.pop()
@@ -182,8 +210,20 @@ def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
             n, count = payload
             items = tuple(results[-count:])
             del results[-count:]
+            seen_refs: set[Ref] = set()
+            for it in items:
+                if isinstance(it, Ref):
+                    if it in seen_refs:
+                        raise RegisterError(
+                            [f"{_ctx}: duplicate control {_safe_repr(render(it))} in expression list"]
+                        )
+                    seen_refs.add(it)
             results.append(AtLeast(n=n, items=items))
             continue
+
+        nodes += 1
+        if nodes > 10_000:
+            raise RegisterError([f"{_ctx}: expression exceeds maximum of 10000 nodes"])
 
         node = payload
         if isinstance(node, str):
@@ -219,13 +259,14 @@ def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
                     raise RegisterError([f"{_ctx}: 'at_least' must be an integer"])
                 if n < 1 or n > len(items):
                     raise RegisterError(
-                        [f"{_ctx}: 'at_least' ({n}) must be between 1 and {len(items)}"]
+                        [f"{_ctx}: 'at_least' ({_safe_repr(n)}) must be between 1 and {len(items)}"]
                     )
                 work.append(("build", (n, len(items))))
                 for child in reversed(items):
                     work.append(("parse", child))
             else:
-                raise RegisterError([f"{_ctx}: invalid expression mapping keys {sorted(map(str, keys))}"])
+                key_list = ", ".join(sorted(_safe_repr(k) for k in keys))
+                raise RegisterError([f"{_ctx}: invalid expression mapping keys [{key_list}]"])
         else:
             raise RegisterError([f"{_ctx}: invalid expression type {type(node).__name__}"])
 
@@ -326,14 +367,14 @@ def _construct_unique_mapping(
             raise yaml.constructor.ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,
-                f"unhashable key {key!r}",
+                f"unhashable key {_safe_repr(key)}",
                 key_node.start_mark,
             ) from exc
         if key in mapping:
             raise yaml.constructor.ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,
-                f"duplicate key {key!r}",
+                f"duplicate key {_safe_repr(key)}",
                 key_node.start_mark,
             )
         mapping[key] = loader.construct_object(value_node, deep=deep)
@@ -351,18 +392,33 @@ def _load_json_no_dups(text: str) -> object:
         out: dict[str, Any] = {}
         for k, v in pairs:
             if k in out:
-                raise ValueError(f"duplicate key {k!r}")
+                raise ValueError(f"duplicate key {_safe_repr(k)}")
             out[k] = v
         return out
 
     def _bad_constant(val: str) -> Any:
-        raise ValueError(f"invalid JSON constant {val!r}")
+        raise ValueError(f"invalid JSON constant {_safe_repr(val)}")
 
     return json.loads(text, object_pairs_hook=_pairs_hook, parse_constant=_bad_constant)
 
 
+def _check_yaml_no_anchors_or_aliases(text: str, path: Path) -> str | None:
+    for event in yaml.parse(text, Loader=_UniqueKeyLoader):
+        if isinstance(event, yaml.AliasEvent):
+            line = event.start_mark.line + 1 if event.start_mark else 1
+            return f"{path}: YAML aliases are not allowed (line {line}: *{_safe_repr(event.alias)})"
+        anchor = getattr(event, "anchor", None)
+        if anchor is not None:
+            line = event.start_mark.line + 1 if event.start_mark else 1
+            return f"{path}: YAML anchors are not allowed (line {line}: &{_safe_repr(anchor)})"
+    return None
+
+
 def _read_doc_file(path: Path) -> tuple[object | None, str | None]:
     try:
+        size = path.stat().st_size
+        if size > _MAX_FILE_BYTES:
+            return None, f"{path}: file is too large ({size} bytes; limit is {_MAX_FILE_BYTES} bytes)"
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"{path}: {exc}"
@@ -371,31 +427,47 @@ def _read_doc_file(path: Path) -> tuple[object | None, str | None]:
         if path.suffix.lower() == ".json":
             data = _load_json_no_dups(text)
         else:
+            anchor_err = _check_yaml_no_anchors_or_aliases(text, path)
+            if anchor_err is not None:
+                return None, anchor_err
             data = yaml.load(text, Loader=_UniqueKeyLoader)
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+    except yaml.YAMLError as exc:
         return None, f"{path}: {exc}"
+    except (
+        KeyError,
+        IndexError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        return None, f"{path}: {type(exc).__name__}: {exc}"
     return data, None
 
 
 def _parse_date(val: object, ctx: str, problems: list[str]) -> date | None:
     if isinstance(val, datetime):
-        problems.append(f"{ctx}: expected YYYY-MM-DD date, got datetime {val.isoformat()!r}")
+        problems.append(f"{ctx}: expected YYYY-MM-DD date, got datetime {_safe_repr(val.isoformat())}")
         return None
     if isinstance(val, date):
         return val
     if isinstance(val, str):
+        if _has_surrogate(val):
+            problems.append(f"{ctx}: string contains invalid surrogate character")
+            return None
         if _ISO_DATE_RE.match(val):
             try:
                 return date.fromisoformat(val)
             except ValueError as exc:
-                problems.append(f"{ctx}: invalid date {val!r}: {exc}")
+                problems.append(f"{ctx}: invalid date {_safe_repr(val)}: {exc}")
                 return None
         try:
             datetime.fromisoformat(val)
         except ValueError:
-            problems.append(f"{ctx}: invalid date {val!r}, expected YYYY-MM-DD")
+            problems.append(f"{ctx}: invalid date {_safe_repr(val)}, expected YYYY-MM-DD")
             return None
-        problems.append(f"{ctx}: expected YYYY-MM-DD date, got datetime {val!r}")
+        problems.append(f"{ctx}: expected YYYY-MM-DD date, got datetime {_safe_repr(val)}")
         return None
     problems.append(f"{ctx}: expected date, got {type(val).__name__}")
     return None
@@ -404,6 +476,9 @@ def _parse_date(val: object, ctx: str, problems: list[str]) -> date | None:
 def _parse_str(val: object, ctx: str, problems: list[str]) -> str | None:
     if not isinstance(val, str):
         problems.append(f"{ctx}: expected string, got {type(val).__name__}")
+        return None
+    if _has_surrogate(val):
+        problems.append(f"{ctx}: string contains invalid surrogate character")
         return None
     return val
 
@@ -423,6 +498,9 @@ def _parse_str_list(
         if not isinstance(item, str):
             problems.append(f"{ctx}[{i}]: expected string, got {type(item).__name__}")
             ok = False
+        elif _has_surrogate(item):
+            problems.append(f"{ctx}[{i}]: string contains invalid surrogate character")
+            ok = False
         else:
             out.append(item)
     return out if ok else None
@@ -438,10 +516,13 @@ def _check_mapping_keys(
     ok = True
     for k in raw:
         if not isinstance(k, str):
-            problems.append(f"{ctx}: key {k!r} must be a string")
+            problems.append(f"{ctx}: key {_safe_repr(k)} must be a string")
+            ok = False
+        elif _has_surrogate(k):
+            problems.append(f"{ctx}: key {_safe_repr(k)} contains invalid surrogate character")
             ok = False
         elif k not in allowed:
-            problems.append(f"{ctx}: unknown field {k!r}")
+            problems.append(f"{ctx}: unknown field {_safe_repr(k)}")
             ok = False
     return ok
 
@@ -459,7 +540,7 @@ def _resolve_targets(
         resolved = list(assets.keys())
         for name in raw_names:
             if name != "*" and name not in assets and name not in groups:
-                problems.append(f"{ctx}: unknown asset or group {name!r}")
+                problems.append(f"{ctx}: unknown asset or group {_safe_repr(name)}")
         if not resolved:
             problems.append(f"{ctx}: matches no assets")
         return tuple(resolved)
@@ -471,12 +552,41 @@ def _resolve_targets(
         elif name in groups:
             resolved_list.extend(groups[name])
         else:
-            problems.append(f"{ctx}: unknown asset or group {name!r}")
+            problems.append(f"{ctx}: unknown asset or group {_safe_repr(name)}")
     deduped = _dedup_preserve(resolved_list)
     if not deduped and raw_names:
         # Unknown names already recorded above unless groups were empty
         pass
     return deduped
+
+
+def _check_expr_duplicates(
+    expr: Expr, eval_assets: Sequence[str], ctx: str, problems: list[str]
+) -> None:
+    if not eval_assets:
+        return
+    stack: list[Expr] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Ref):
+            continue
+        direct_refs = [it for it in node.items if isinstance(it, Ref)]
+        if len(direct_refs) >= 2:
+            reported: set[tuple[str, str]] = set()
+            for asset_id in eval_assets:
+                seen: set[tuple[str, str]] = set()
+                for r in direct_refs:
+                    pair = (r.control, r.asset if r.asset is not None else asset_id)
+                    if pair in seen and pair not in reported:
+                        reported.add(pair)
+                        problems.append(
+                            f"{ctx}: duplicate control {_safe_repr(render(r))} in expression list "
+                            f"(resolves to {_safe_repr(f'{pair[0]}@{pair[1]}')})"
+                        )
+                    seen.add(pair)
+        for it in node.items:
+            if isinstance(it, AtLeast):
+                stack.append(it)
 
 
 def _parse_expr_field(
@@ -485,6 +595,8 @@ def _parse_expr_field(
     assets: dict[str, Asset],
     ctx: str,
     problems: list[str],
+    *,
+    eval_assets: Sequence[str] = (),
 ) -> Expr | None:
     try:
         expr = parse_expr(raw, _ctx=ctx)
@@ -493,9 +605,10 @@ def _parse_expr_field(
         return None
     for ref in refs(expr):
         if ref.control not in controls:
-            problems.append(f"{ctx}: unknown control {ref.control!r}")
+            problems.append(f"{ctx}: unknown control {_safe_repr(ref.control)}")
         if ref.asset is not None and ref.asset not in assets:
-            problems.append(f"{ctx}: unknown asset {ref.asset!r}")
+            problems.append(f"{ctx}: unknown asset {_safe_repr(ref.asset)}")
+    _check_expr_duplicates(expr, eval_assets, ctx, problems)
     return expr
 
 
@@ -518,13 +631,13 @@ def _parse_exception_item(
         exc_id = f"<missing-{idx_ctx}>"
         item_ctx = idx_ctx
     elif not _is_valid_id(raw_id):
-        problems.append(f"{idx_ctx}: invalid exception id {raw_id!r}")
+        problems.append(f"{idx_ctx}: invalid exception id {_safe_repr(raw_id)}")
         exc_id = f"<invalid-{idx_ctx}>"
         item_ctx = idx_ctx
     else:
         assert isinstance(raw_id, str)
         exc_id = raw_id
-        item_ctx = f"{idx_ctx.split(':', 1)[0]} exception {exc_id!r}"
+        item_ctx = f"{idx_ctx.split(':', 1)[0]} exception {_safe_repr(exc_id)}"
         if exc_id in seen_exc_ids:
             problems.append(f"{item_ctx}: duplicate exception id (already defined in {seen_exc_ids[exc_id]})")
         else:
@@ -571,9 +684,9 @@ def _parse_exception_item(
     valid_waives: list[str] = []
     for w in waives_list:
         if not _is_valid_id(w):
-            problems.append(f"{item_ctx}.waives: invalid control id {w!r}")
+            problems.append(f"{item_ctx}.waives: invalid control id {_safe_repr(w)}")
         elif w not in controls:
-            problems.append(f"{item_ctx}.waives: unknown control {w!r}")
+            problems.append(f"{item_ctx}.waives: unknown control {_safe_repr(w)}")
         else:
             valid_waives.append(w)
     waives = _dedup_preserve(valid_waives)
@@ -593,13 +706,23 @@ def _parse_exception_item(
         for ctrl_id in waives:
             if not (controls[ctrl_id].applies_to & scope_set):
                 problems.append(
-                    f"{item_ctx}: waived control {ctrl_id!r} applies to none of the assets in scope"
+                    f"{item_ctx}: waived control {_safe_repr(ctrl_id)} applies to none of the assets in scope"
                 )
 
     comp: Expr | None = None
     if "compensated_by" in item:
+        eval_assets = (
+            [a for a in scope if any(a in controls[c].applies_to for c in waives)]
+            if waives
+            else list(scope)
+        )
         comp = _parse_expr_field(
-            item["compensated_by"], controls, assets, f"{item_ctx}.compensated_by", problems
+            item["compensated_by"],
+            controls,
+            assets,
+            f"{item_ctx}.compensated_by",
+            problems,
+            eval_assets=eval_assets,
         )
 
     approved: date | None = None
@@ -653,7 +776,7 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
         if "version" in data:
             v = data["version"]
             if not isinstance(v, int) or isinstance(v, bool) or v != 1:
-                problems.append(f"{name}.version: version must be integer 1, got {v!r}")
+                problems.append(f"{name}.version: version must be integer 1, got {_safe_repr(v)}")
         for section in ("assets", "controls", "objectives", "exceptions"):
             if section in data and not isinstance(data[section], list):
                 problems.append(
@@ -680,10 +803,10 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 problems.append(f"{idx_ctx}: missing required field 'id'")
                 continue
             if not _is_valid_id(raw_id):
-                problems.append(f"{idx_ctx}: invalid asset id {raw_id!r}")
+                problems.append(f"{idx_ctx}: invalid asset id {_safe_repr(raw_id)}")
                 continue
             assert isinstance(raw_id, str)
-            item_ctx = f"{name} asset {raw_id!r}"
+            item_ctx = f"{name} asset {_safe_repr(raw_id)}"
             _check_mapping_keys(item, _ASSET_KEYS, item_ctx, problems)
 
             if raw_id in assets:
@@ -705,7 +828,7 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                     valid_g: list[str] = []
                     for g in g_list:
                         if not _is_valid_id(g):
-                            problems.append(f"{item_ctx}.groups: invalid group name {g!r}")
+                            problems.append(f"{item_ctx}.groups: invalid group name {_safe_repr(g)}")
                         else:
                             valid_g.append(g)
                     parsed_groups = _dedup_preserve(valid_g)
@@ -716,7 +839,7 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 groups.setdefault(g, []).append(raw_id)
 
     for g in sorted(set(groups) & set(assets)):
-        problems.append(f"name {g!r} cannot be both an asset id and a group name")
+        problems.append(f"name {_safe_repr(g)} cannot be both an asset id and a group name")
 
     # Pass 2: Controls
     controls: dict[str, Control] = {}
@@ -737,10 +860,10 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 problems.append(f"{idx_ctx}: missing required field 'id'")
                 continue
             if not _is_valid_id(raw_id):
-                problems.append(f"{idx_ctx}: invalid control id {raw_id!r}")
+                problems.append(f"{idx_ctx}: invalid control id {_safe_repr(raw_id)}")
                 continue
             assert isinstance(raw_id, str)
-            item_ctx = f"{name} control {raw_id!r}"
+            item_ctx = f"{name} control {_safe_repr(raw_id)}"
             _check_mapping_keys(item, _CONTROL_KEYS, item_ctx, problems)
 
             if raw_id in controls:
@@ -771,7 +894,7 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 if st is not None:
                     if st not in _VALID_STATUSES:
                         problems.append(
-                            f"{item_ctx}.status: invalid status {st!r} (expected one of {sorted(_VALID_STATUSES)})"
+                            f"{item_ctx}.status: invalid status {_safe_repr(st)} (expected one of {sorted(_VALID_STATUSES)})"
                         )
                     else:
                         status = st
@@ -794,7 +917,9 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                         f"{item_ctx}.verify_every_days: expected integer, got {type(ved).__name__}"
                     )
                 elif ved <= 0:
-                    problems.append(f"{item_ctx}.verify_every_days: must be positive, got {ved}")
+                    problems.append(
+                        f"{item_ctx}.verify_every_days: must be positive, got {_safe_repr(ved)}"
+                    )
                 else:
                     verify_every_days = ved
                 if "verified" not in item:
@@ -830,10 +955,10 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 problems.append(f"{idx_ctx}: missing required field 'id'")
                 continue
             if not _is_valid_id(raw_id):
-                problems.append(f"{idx_ctx}: invalid objective id {raw_id!r}")
+                problems.append(f"{idx_ctx}: invalid objective id {_safe_repr(raw_id)}")
                 continue
             assert isinstance(raw_id, str)
-            item_ctx = f"{name} objective {raw_id!r}"
+            item_ctx = f"{name} objective {_safe_repr(raw_id)}"
             _check_mapping_keys(item, _OBJECTIVE_KEYS, item_ctx, problems)
 
             if raw_id in objectives:
@@ -865,7 +990,12 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 problems.append(f"{item_ctx}: missing required field 'requires'")
             else:
                 req_expr = _parse_expr_field(
-                    item["requires"], controls, assets, f"{item_ctx}.requires", problems
+                    item["requires"],
+                    controls,
+                    assets,
+                    f"{item_ctx}.requires",
+                    problems,
+                    eval_assets=target_assets,
                 )
 
             severity = "high"
@@ -874,7 +1004,7 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                 if sev is not None:
                     if sev not in _VALID_SEVERITIES:
                         problems.append(
-                            f"{item_ctx}.severity: invalid severity {sev!r} (expected one of {sorted(_VALID_SEVERITIES)})"
+                            f"{item_ctx}.severity: invalid severity {_safe_repr(sev)} (expected one of {sorted(_VALID_SEVERITIES)})"
                         )
                     else:
                         severity = sev
@@ -935,11 +1065,22 @@ def _expand_paths(paths: Iterable[str | Path], problems: list[str]) -> list[Path
         if not p.exists():
             problems.append(f"{p}: path does not exist")
         elif p.is_dir():
+            try:
+                children = list(p.iterdir())
+            except OSError as exc:
+                problems.append(f"{p}: {exc}")
+                continue
             matched = sorted(
                 child
-                for child in p.iterdir()
+                for child in children
                 if child.is_file() and child.suffix.lower() in {".yaml", ".yml", ".json"}
             )
+            if not matched:
+                has_subdirs = any(child.is_dir() for child in children)
+                msg = f"no register files (*.yaml, *.yml, *.json) in {p}"
+                if has_subdirs:
+                    msg += " (subdirectories were not searched)"
+                problems.append(msg)
             files.extend(matched)
         elif p.is_file():
             files.append(p)
@@ -950,6 +1091,8 @@ def _expand_paths(paths: Iterable[str | Path], problems: list[str]) -> list[Path
 
 def load(paths: Sequence[str | Path]) -> Register:
     """Load and merge one or more YAML/JSON files or directories into a Register."""
+    if not paths:
+        raise RegisterError(["no register files or directories given"])
     problems: list[str] = []
     files = _expand_paths(paths, problems)
     docs: list[tuple[str, object]] = []
@@ -988,7 +1131,7 @@ def load_exceptions(path: str | Path, register: Register) -> list[Exc]:
     if "version" in data:
         v = data["version"]
         if not isinstance(v, int) or isinstance(v, bool) or v != 1:
-            problems.append(f"{name}.version: version must be integer 1, got {v!r}")
+            problems.append(f"{name}.version: version must be integer 1, got {_safe_repr(v)}")
 
     if "exceptions" not in data:
         problems.append(f"{name}: missing required field 'exceptions'")

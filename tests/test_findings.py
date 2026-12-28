@@ -68,6 +68,8 @@ def test_council_demo_exact_findings():
         ("error", "CH002", "EX-101, EX-114"),
         ("error", "CH003", "EX-107"),
         ("warning", "CH007", "O-ADMIN@backup-server"),
+        ("warning", "CH010", "O-ADMIN@backup-server"),
+        ("warning", "CH010", "O-DETECT@backup-server"),
         ("warning", "CH009", "O-RECOVER@hr-fileshare"),
         ("warning", "CH004", "EX-109"),
         ("warning", "CH005", "EX-098"),
@@ -76,6 +78,12 @@ def test_council_demo_exact_findings():
     ]
 
     by_key = {(f.code, f.subject): f for f in analysis.findings}
+    # CH010 double counting on council demo
+    ch010_admin = by_key[("CH010", "O-ADMIN@backup-server")]
+    assert ch010_admin.detail["double_counted"] == (("C-VPN", "backup-server"),)
+    assert ch010_admin.detail["certain"]
+    ch010_detect = by_key[("CH010", "O-DETECT@backup-server")]
+    assert ch010_detect.detail["double_counted"] == ()
     # CH003 detail names why
     assert "C-WAF" in by_key[("CH003", "EX-107")].message
     assert "edge-gateway" in by_key[("CH003", "EX-107")].message
@@ -103,8 +111,8 @@ def test_council_proposal_ex125():
     assert cmp.bad
     assert cmp.lost == (("O-DETECT", "backup-server", date(2027, 1, 5), (("EX-109", "EX-118", "EX-125"),)),)
     assert cmp.new == (("EX-125", "circular", date(2027, 1, 5)),)
-    assert ("EX-109", "chained", "circular", date(2027, 1, 5)) in cmp.worse
-    assert ("EX-118", "solid", "circular", date(2027, 1, 5)) in cmp.worse
+    assert ("EX-109", "backup-server", "chained", "circular", date(2027, 1, 5)) in cmp.worse
+    assert ("EX-118", "backup-server", "solid", "circular", date(2027, 1, 5)) in cmp.worse
 
     # At 2027-01-05, EX-109, EX-118, EX-125 form a circle.
     after_analysis = analyse(after, date(2027, 1, 5), horizon_days=90)
@@ -175,3 +183,30 @@ def test_ch007_future_knowingly_given_up():
     assert len(ch007) == 1
     assert ch007[0].detail["given_up_by"] == ("EX-FUT",)
     assert "given up knowingly" in ch007[0].message
+
+
+def test_ch006_max_verified_and_ch007_assume_lapse():
+    huge_int = int("0x" + ("1" * 6000), 16)
+    r = _reg(
+        controls=[
+            {"id": "C1"},
+            {"id": "C2", "until": "2026-03-10", "verified": "9999-12-31", "verify_every_days": 90},
+            {"id": "C3", "verified": "2026-01-01", "verify_every_days": huge_int},
+        ],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {
+                "id": "EX1",
+                "waives": "C1",
+                "scope": ["a1"],
+                "compensated_by": "C2",
+                "approved": "2026-03-01",
+                "expires": "2026-03-05",
+            }
+        ],
+    )
+    a = analyse(r, date(2026, 3, 1), horizon_days=30, assume_lapse=True)
+    assert not any(f.code == "CH006" for f in a.findings)
+    ch007 = [f for f in a.findings if f.code == "CH007"]
+    assert len(ch007) == 1
+    assert ch007[0].detail["breaking"] == (("EX1",),)

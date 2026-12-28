@@ -8,12 +8,14 @@ from cardhouse.engine import (
     Pair,
     Reason,
     State,
+    Support,
     blame,
     circles,
     exception_verdict,
     is_open,
     load_on_controls,
     objective_verdicts,
+    support,
 )
 from cardhouse.model import (
     Asset,
@@ -54,6 +56,7 @@ __all__ = [
     "Register",
     "RegisterError",
     "State",
+    "Support",
     "blame",
     "circles",
     "compare",
@@ -69,5 +72,6 @@ __all__ = [
     "parse_expr",
     "refs",
     "render",
+    "support",
     "timeline",
 ]

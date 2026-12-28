@@ -35,8 +35,8 @@ def test_cli_check_fail_on_levels(tmp_path, capsys):
         """
 version: 1
 assets: [{id: a1}]
-controls: [{id: C1}, {id: C2}]
-objectives: [{id: O1, applies_to: [a1], requires: C1}]
+controls: [{id: C1}, {id: C2}, {id: C3}]
+objectives: [{id: O1, applies_to: [a1], requires: C3}]
 exceptions:
   - {id: EX1, waives: C1, scope: [a1], compensated_by: C2, approved: 2026-01-01}
 """,

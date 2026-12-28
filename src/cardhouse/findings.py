@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
@@ -14,11 +14,13 @@ from cardhouse.engine import (
     Pair,
     Reason,
     State,
+    Support,
     blame,
     circles,
     exception_verdict,
     load_on_controls,
     objective_verdicts,
+    support,
 )
 from cardhouse.model import Exc, Register, holds, refs, render
 from cardhouse.timeline import Change, given_up_by, timeline
@@ -53,6 +55,7 @@ class Analysis:
     load: list[Load]
     timeline: list[Change]
     findings: list[Finding]
+    supports: dict[tuple[str, str], Support] = field(default_factory=dict)
 
 
 def _label(title: str, item_id: str) -> str:
@@ -206,13 +209,22 @@ def analyse(
     tl_changes = timeline(register, as_of, horizon_days, assume_lapse)
 
     blames: dict[tuple[str, str], Blame] = {}
+    supports: dict[tuple[str, str], Support] = {}
     findings: list[Finding] = []
 
     # CH001 (error) and CH009 (warning): lost objectives at as_of
     for ov in obj_verdicts:
         if ov.verdict != "lost":
             continue
-        b = blame(register, ov.objective, ov.asset, as_of, as_of=as_of, assume_lapse=assume_lapse)
+        b = blame(
+            register,
+            ov.objective,
+            ov.asset,
+            as_of,
+            as_of=as_of,
+            assume_lapse=assume_lapse,
+            state=state,
+        )
         blames[(ov.objective, ov.asset)] = b
         obj = register.objectives[ov.objective]
         subject = f"{ov.objective}@{ov.asset}"
@@ -400,6 +412,8 @@ def analyse(
     for ctrl in register.controls.values():
         if ctrl.verified is None or ctrl.verify_every_days is None:
             continue
+        if ctrl.verify_every_days > (date.max - ctrl.verified).days:
+            continue
         due = ctrl.verified + timedelta(days=ctrl.verify_every_days)
         if as_of <= due:
             continue
@@ -448,13 +462,26 @@ def analyse(
     # CH007 (warning): objective/asset not lost at as_of that is lost at some date in horizon
     non_lost_keys = {(ov.objective, ov.asset) for ov in obj_verdicts if ov.verdict != "lost"}
     recorded_future_loss: set[tuple[str, str]] = set()
+    future_states: dict[date, State] = {}
     for ch in tl_changes:
         for obj_id, asset_id, _before_v, after_v in ch.objective_changes:
             key = (obj_id, asset_id)
             if key not in non_lost_keys or key in recorded_future_loss or after_v != "lost":
                 continue
             recorded_future_loss.add(key)
-            fb = blame(register, obj_id, asset_id, ch.date, as_of=as_of, assume_lapse=assume_lapse)
+            fstate = future_states.get(ch.date)
+            if fstate is None:
+                fstate = State(register, ch.date, as_of, assume_lapse)
+                future_states[ch.date] = fstate
+            fb = blame(
+                register,
+                obj_id,
+                asset_id,
+                ch.date,
+                as_of=as_of,
+                assume_lapse=assume_lapse,
+                state=fstate,
+            )
             given_up = given_up_by(register, fb)
             obj = register.objectives[obj_id]
             causes = "; ".join(ch.events)
@@ -505,6 +532,43 @@ def analyse(
                 )
             )
 
+    # CH010 (warning): leaning objectives and double-counting check
+    for ov in obj_verdicts:
+        if ov.verdict != "leaning":
+            continue
+        sup = support(state, ov.objective, ov.asset)
+        supports[(ov.objective, ov.asset)] = sup
+        obj = register.objectives[ov.objective]
+        standing_str = ", ".join(
+            p[0] if p[1] == ov.asset else f"{p[0]}@{p[1]}" for p in sup.standing
+        )
+        obj_str = _obj_label(register, ov.objective)
+        asset_str = _asset_label(register, ov.asset)
+        if sup.double_counted:
+            dc_str = ", ".join(
+                p[0] if p[1] == ov.asset else f"{p[0]}@{p[1]}" for p in sup.double_counted
+            )
+            verb = "counted twice" if sup.certain else "may be counted twice"
+            msg = f"{obj_str} on {asset_str} still holds, but only through {standing_str} ({dc_str} {verb})."
+        else:
+            msg = f"{obj_str} on {asset_str} still holds, but only through {standing_str}."
+        findings.append(
+            Finding(
+                code="CH010",
+                level="warning",
+                subject=f"{ov.objective}@{ov.asset}",
+                message=msg,
+                detail={
+                    "objective": ov.objective,
+                    "asset": ov.asset,
+                    "severity": obj.severity,
+                    "standing": sup.standing,
+                    "double_counted": sup.double_counted,
+                    "certain": sup.certain,
+                },
+            )
+        )
+
     findings.sort(
         key=lambda f: (
             LEVEL_ORDER[f.level],
@@ -526,4 +590,5 @@ def analyse(
         load=loads,
         timeline=tl_changes,
         findings=findings,
+        supports=supports,
     )
