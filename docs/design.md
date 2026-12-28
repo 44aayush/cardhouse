@@ -118,7 +118,7 @@ Verdicts change only on event dates: approved, the day after expires, closed, co
 
 ## Proposals and diffs
 
-`propose` adds exceptions from a file and compares before and after on as_of and on every event date in the horizon. It reports objectives newly lost, *other people's* exceptions that get worse (with owner, so they can be told), and the verdict of the new exceptions themselves, each with the first date it happens. `diff` does the same for two versions of a register. Both exit 1 if an objective is newly lost, or an exception newly becomes void or circular.
+`propose` adds exceptions from a file and compares before and after on as_of and on every event date in the horizon. It reports objectives newly lost, *other people's* exceptions that get worse (with owner, so they can be told), and the verdict of the new exceptions themselves, each with the first date it happens. `diff` does the same for two versions of a register. Both exit 1 if an objective is newly lost (other than knowingly, see CH009), or an exception newly becomes void or circular.
 
 ## Findings
 
@@ -132,6 +132,9 @@ Verdicts change only on event dates: approved, the day after expires, closed, co
 | CH006 | warning | a control that exceptions lean on is overdue for verification |
 | CH007 | warning | objective held today will be lost within the horizon |
 | CH008 | note | exception without expiry |
+| CH009 | warning | objective given up knowingly: one openly accepted risk is enough to lose it |
+
+CH009 replaces CH001 when at least one breaking set is a single exception that claims no compensation. Somebody signed for that loss, so it must not drown out the losses nobody knows about. The same rule applies to `propose` and `diff`: a newly lost objective of this kind is reported but does not make them fail.
 
 Exit codes: 0 nothing at or above --fail-on (default error), 1 findings, 2 bad input or usage.
 

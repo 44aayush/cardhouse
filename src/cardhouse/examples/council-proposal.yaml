@@ -1,0 +1,12 @@
+# A new request: is it safe to sign?
+version: 1
+exceptions:
+  - id: EX-125
+    title: Backup server moves to the shared network during the migration
+    waives: C-SEGMENT
+    scope: [backup-server]
+    compensated_by: C-LOG
+    owner: Network team
+    approver: Head of IT
+    approved: 2027-01-05
+    expires: 2027-03-31

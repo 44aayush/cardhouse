@@ -1,0 +1,145 @@
+# A fictional town council. Every exception below was reasonable on the day it was signed.
+version: 1
+
+assets:
+  - {id: payroll-db, title: Payroll database, groups: [internal, records]}
+  - {id: hr-fileshare, title: HR file share, groups: [internal, records]}
+  - {id: backup-server, title: Backup server, groups: [internal]}
+  - {id: citizen-portal, title: Citizen portal, groups: [public]}
+  - {id: edge-gateway, title: Internet gateway, groups: [public]}
+
+controls:
+  - id: C-MFA
+    title: Multi-factor sign-in for administrators
+  - id: C-VPN
+    title: Reachable only over the staff VPN
+    applies_to: [internal]
+    until: 2027-04-01          # replaced by C-ZTNA on the same day
+    verified: 2026-06-01
+    verify_every_days: 90
+  - id: C-ZTNA
+    title: Reachable only through the new access broker
+    applies_to: [internal]
+    from: 2027-04-01
+  - id: C-SEGMENT
+    title: Separate network segment
+    applies_to: [internal]
+  - id: C-PATCH
+    title: Security patches within 30 days
+  - id: C-WAF
+    title: Web application firewall
+    applies_to: [edge-gateway]
+  - id: C-LOG
+    title: Logs sent to central monitoring
+  - id: C-EDR
+    title: Endpoint detection agent
+    applies_to: [internal]
+  - id: C-RESTORE
+    title: Restore tested every quarter
+    applies_to: [records]
+
+objectives:
+  - id: O-ADMIN
+    title: Only our own staff can get administrator access
+    applies_to: [internal]
+    requires: {all: [C-MFA, {any: [C-VPN, C-ZTNA]}]}
+    severity: critical
+    refs: ["NIS2 Art. 21(2)(j)"]
+  - id: O-EXPLOIT
+    title: Known flaws cannot be exploited from the internet
+    applies_to: [citizen-portal]
+    requires: C-PATCH
+    severity: high
+    refs: ["NIS2 Art. 21(2)(e)"]
+  - id: O-DETECT
+    title: A break-in is noticed within a day
+    applies_to: [internal]
+    requires: C-LOG
+    severity: high
+    refs: ["NIS2 Art. 21(2)(b)"]
+  - id: O-RECOVER
+    title: Staff records can be restored after an attack
+    applies_to: [records]
+    requires: C-RESTORE
+    severity: medium
+    refs: ["NIS2 Art. 21(2)(c)"]
+
+exceptions:
+  - id: EX-101
+    title: Payroll software does not support MFA
+    waives: C-MFA
+    scope: [payroll-db]
+    compensated_by: C-VPN
+    owner: Finance IT
+    approver: CISO
+    approved: 2026-02-10
+    expires: 2027-02-10
+  - id: EX-114
+    title: Payroll vendor connects without our VPN for support
+    waives: C-VPN
+    scope: [payroll-db]
+    compensated_by: C-MFA
+    owner: Procurement
+    approver: Head of IT
+    approved: 2026-07-03
+    expires: 2027-07-03
+  - id: EX-107
+    title: Portal framework cannot be patched before the rebuild
+    waives: C-PATCH
+    scope: [citizen-portal]
+    compensated_by: C-WAF@edge-gateway
+    owner: Digital Services
+    approver: CISO
+    approved: 2026-04-15
+    expires: 2027-04-15
+  - id: EX-121
+    title: Web firewall off, it blocks the new payment form
+    waives: C-WAF
+    scope: [edge-gateway]
+    owner: Network team
+    approver: Head of IT
+    approved: 2026-11-20
+    expires: 2027-02-20
+  - id: EX-109
+    title: Backup server cannot forward its logs
+    waives: C-LOG
+    scope: [backup-server]
+    compensated_by: C-EDR
+    owner: Infrastructure
+    approver: CISO
+    approved: 2026-05-04
+    expires: 2027-05-04
+  - id: EX-118
+    title: Detection agent crashes the backup software
+    waives: C-EDR
+    scope: [backup-server]
+    compensated_by: C-SEGMENT
+    owner: Infrastructure
+    approver: CISO
+    approved: 2026-09-14
+    expires: 2027-09-14
+  - id: EX-119
+    title: Backup console has no MFA
+    waives: C-MFA
+    scope: [backup-server]
+    compensated_by: C-VPN
+    owner: Infrastructure
+    approver: CISO
+    approved: 2026-09-20
+    expires: 2027-06-30
+  - id: EX-098
+    title: File share patched every quarter only
+    waives: C-PATCH
+    scope: [hr-fileshare]
+    compensated_by: C-SEGMENT
+    owner: HR systems
+    approver: CISO
+    approved: 2025-10-31
+    expires: 2026-10-31
+  - id: EX-112
+    title: No restore tests for the HR file share this year
+    waives: C-RESTORE
+    scope: [hr-fileshare]
+    owner: HR systems
+    approver: CISO
+    approved: 2026-06-12
