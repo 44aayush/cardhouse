@@ -58,6 +58,35 @@ def test_check_announces_the_day_nobody_accepts_the_loss_any_more():
     assert "nobody accepting it any more" in " ".join(render_text(analysis, register).split())
 
 
+def test_accepted_loss_becomes_joint_when_another_control_retires():
+    register = reg(
+        ["MFA", {"id": "LOG", "until": "2027-03-01"}, {"id": "OTHER", "until": "2027-02-01"}],
+        objective(["MFA", "LOG"]),
+        [exc("E1", "MFA")],
+    )
+    analysis = analyse(register, date(2026, 12, 28))
+    assert [f.detail["date"] for f in analysis.findings if f.code == "CH007"] == [date(2027, 3, 1)]
+
+
+def test_new_exception_without_end_is_judged_on_every_known_date():
+    controls = ["C1", {"id": "VPN", "until": "2028-06-01"}]
+    before = reg(controls, objective("C1"), [])
+    after = reg(controls, objective("C1"), [exc("N1", "C1", "2026-03-01", compensated_by="VPN")])
+    result = compare(before, after, T, 30)
+    assert result.bad and result.new == (("N1", "void", date(2028, 6, 1)),)
+
+
+def test_chain_names_the_asset_of_every_step():
+    register = reg(
+        ["MFA", "VPN", "S1"],
+        objective("MFA"),
+        [exc("E1", "MFA", compensated_by="VPN@a2"), exc("E2", "VPN", scope=("a2",), compensated_by="S1")],
+        assets=("a1", "a2"),
+    )
+    text = " ".join(render_text(analyse(register, T), register).split())
+    assert "E1 on a1 relies on VPN on a2, which E2 sets aside, relying on S1 on a2 (in place)" in text
+
+
 def test_moving_the_approval_date_into_the_future_is_bad():
     controls = ["C1", {"id": "C3", "status": "failed"}]
     before = reg(controls, objective("C1"), [exc("E1", "C1", "2025-01-01", compensated_by="C3")])
@@ -108,6 +137,10 @@ def test_broken_link_and_linked_directory_are_errors(tmp_path):
     with pytest.raises(RegisterError, match="not a readable file"):
         load([register_dir])
     (register_dir / "exceptions.yaml").unlink()
+    (register_dir / "team").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(RegisterError, match="broken link"):
+        load([register_dir])
+    (register_dir / "team").unlink()
     (tmp_path / "elsewhere").mkdir()
     (register_dir / "team").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(RegisterError, match="links to directories are not followed"):

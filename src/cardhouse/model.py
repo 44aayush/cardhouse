@@ -1114,6 +1114,9 @@ def _walk_register_dir(root: Path, problems: list[str] | None = None) -> list[Pa
                         problems.append(
                             f"{entry}: links to directories are not followed; name the directory itself"
                         )
+                elif entry.is_symlink() and not entry.exists():
+                    if problems is not None:
+                        problems.append(f"{entry}: not a readable file (broken link?)")
                 elif entry.is_dir():
                     subdirs.append(entry)
                 elif entry.suffix.lower() in {".yaml", ".yml", ".json"}:

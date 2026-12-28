@@ -53,6 +53,17 @@ def _clamp_end(as_of: date, horizon_days: int) -> date:
     return as_of + timedelta(days=horizon_days)
 
 
+def _last_known_date(register: Register) -> date:
+    """The last date on which anything in the register can change."""
+    dates = [d for c in register.controls.values() for d in (c.start, c.until) if d is not None]
+    for exc in register.exceptions.values():
+        dates.append(exc.approved)
+        dates += [
+            d + timedelta(days=1) for d in (exc.expires, exc.closed) if d is not None and d < date.max
+        ]
+    return max(dates, default=date.min)
+
+
 def event_dates(
     register: Register,
     start: date,
@@ -179,6 +190,8 @@ def compare(
             for last in (exc.expires, exc.closed):
                 if last is not None and last < date.max:
                     end = max(end, last + timedelta(days=1))
+            if exc.expires is None and exc.closed is None:
+                end = max(end, _last_known_date(after))
     ev_before = event_dates(before, as_of, end, as_of, assume_lapse)
     ev_after = event_dates(after, as_of, end, as_of, assume_lapse)
     extra_approved = {

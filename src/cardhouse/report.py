@@ -484,20 +484,24 @@ def _leaning_lines(
 def _chained_line(path: dict[str, Any], register: Register, clean: Callable[[str], str]) -> str:
     steps = path["steps"]
     first = steps[0]
+
+    def place(asset_id: str) -> str:
+        return "" if asset_id == path["root_asset"] else f" on {_asset_label(register, asset_id, clean)}"
+
     parts = [
         f"{_exc_label(register, first['from_exception'], clean)} on "
         f"{_asset_label(register, path['root_asset'], clean)} relies on "
-        f"{_ctrl_label(register, first['control'], clean)}"
+        f"{_ctrl_label(register, first['control'], clean)}{place(first['asset'])}"
     ]
     for idx, step in enumerate(steps):
         target_exc = _exc_label(register, step["to_exception"], clean)
         if idx + 1 < len(steps):
-            next_ctrl = _ctrl_label(register, steps[idx + 1]["control"], clean)
+            following = steps[idx + 1]
+            next_ctrl = _ctrl_label(register, following["control"], clean) + place(following["asset"])
             parts.append(f"which {target_exc} sets aside, relying on {next_ctrl}")
         else:
             standing = " and ".join(
-                _ctrl_label(register, ctrl_id, clean)
-                + ("" if a == path["root_asset"] else f" on {_asset_label(register, a, clean)}")
+                _ctrl_label(register, ctrl_id, clean) + place(a)
                 for ctrl_id, a in path["end_controls"]
             )
             parts.append(f"which {target_exc} sets aside, relying on {standing} (in place)")
@@ -1525,7 +1529,7 @@ def render_comparison(
         out.append(_wrap_line(headline, indent="", subsequent_indent=""))
     out.append(
         _wrap_line(
-            f"As of {as_of.isoformat()} (looking ahead {horizon_days} days, and to the end of every new exception).",
+            f"As of {as_of.isoformat()} (looking ahead {horizon_days} days, and over the whole life of every new exception).",
             subsequent_indent="",
         )
     )
