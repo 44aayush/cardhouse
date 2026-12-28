@@ -1,5 +1,6 @@
 from datetime import date
 from pathlib import Path
+import time
 
 from cardhouse.findings import analyse
 from cardhouse.model import load, load_exceptions, parse
@@ -210,3 +211,140 @@ def test_ch006_max_verified_and_ch007_assume_lapse():
     ch007 = [f for f in a.findings if f.code == "CH007"]
     assert len(ch007) == 1
     assert ch007[0].detail["breaking"] == (("EX1",),)
+
+
+def test_expired_acceptance_ch001_and_ch009_names_other_breaking_sets():
+    as_of = date(2026, 3, 1)
+    r_exp = _reg(
+        controls=[{"id": "C1"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {
+                "id": "EX-EXP",
+                "waives": "C1",
+                "scope": ["a1"],
+                "approved": "2026-01-01",
+                "expires": "2026-02-01",
+            }
+        ],
+    )
+    a_exp = analyse(r_exp, as_of)
+    ch001 = [f for f in a_exp.findings if f.code == "CH001"]
+    assert len(ch001) == 1
+    assert "2026-02-01" in ch001[0].message
+    assert "ended on 2026-02-01" in ch001[0].message
+
+    r_ch009 = _reg(
+        controls=[{"id": "C1"}, {"id": "C2"}, {"id": "C3"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": ["C1", "C2", "C3"]}],
+        exceptions=[
+            {"id": "EX-ACC", "waives": "C1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2026-06-01"},
+            {"id": "EX-OTHER", "waives": "C2", "scope": ["a1"], "approved": "2026-01-01"},
+        ],
+    )
+    a_9 = analyse(r_ch009, as_of)
+    ch009 = [f for f in a_9.findings if f.code == "CH009"]
+    assert len(ch009) == 1
+    assert "EX-OTHER" in ch009[0].message
+
+
+def test_chain_listing_bfs_40_layers_and_1200_depth():
+    as_of = date(2026, 3, 1)
+
+    # 40 layers with 2 safeguards each (exponential paths if enumerated): must finish < 1s.
+    controls_40 = [{"id": "C0"}, {"id": "C-END"}]
+    excs_40 = []
+    for layer in range(1, 40):
+        controls_40.append({"id": f"CA-{layer}"})
+        controls_40.append({"id": f"CB-{layer}"})
+    excs_40.append(
+        {
+            "id": "EX-ROOT",
+            "waives": "C0",
+            "scope": ["a1"],
+            "compensated_by": {"any": ["CA-1", "CB-1"]},
+            "approved": "2026-01-01",
+        }
+    )
+    for layer in range(1, 39):
+        comp = {"any": [f"CA-{layer + 1}", f"CB-{layer + 1}"]}
+        excs_40.append(
+            {
+                "id": f"EXA-{layer}",
+                "waives": f"CA-{layer}",
+                "scope": ["a1"],
+                "compensated_by": comp,
+                "approved": "2026-01-01",
+            }
+        )
+        excs_40.append(
+            {
+                "id": f"EXB-{layer}",
+                "waives": f"CB-{layer}",
+                "scope": ["a1"],
+                "compensated_by": comp,
+                "approved": "2026-01-01",
+            }
+        )
+    excs_40.append(
+        {
+            "id": "EXA-39",
+            "waives": "CA-39",
+            "scope": ["a1"],
+            "compensated_by": "C-END",
+            "approved": "2026-01-01",
+        }
+    )
+    excs_40.append(
+        {
+            "id": "EXB-39",
+            "waives": "CB-39",
+            "scope": ["a1"],
+            "compensated_by": "C-END",
+            "approved": "2026-01-01",
+        }
+    )
+    r40 = _reg(controls=controls_40, exceptions=excs_40)
+    t0 = time.perf_counter()
+    a40 = analyse(r40, as_of)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0
+    root_ch004 = next(f for f in a40.findings if f.code == "CH004" and f.subject == "EX-ROOT")
+    assert len(root_ch004.detail["chains"]) == 1
+    assert root_ch004.detail["chains"][0]["other_ways"] == "many"
+
+    # Shortest path chosen by BFS + cheap exact other_ways count
+    r_short = _reg(
+        controls=[{"id": "C0"}, {"id": "C1"}, {"id": "C2"}, {"id": "C3"}, {"id": "C-OK"}],
+        exceptions=[
+            {"id": "EX0", "waives": "C0", "scope": ["a1"], "compensated_by": {"any": ["C1", "C3"]}, "approved": "2026-01-01"},
+            {"id": "EX1", "waives": "C1", "scope": ["a1"], "compensated_by": "C2", "approved": "2026-01-01"},
+            {"id": "EX2", "waives": "C2", "scope": ["a1"], "compensated_by": "C-OK", "approved": "2026-01-01"},
+            {"id": "EX3", "waives": "C3", "scope": ["a1"], "compensated_by": "C-OK", "approved": "2026-01-01"},
+        ],
+    )
+    a_short = analyse(r_short, as_of)
+    ch_short = next(f for f in a_short.findings if f.code == "CH004" and f.subject == "EX0")
+    assert len(ch_short.detail["chains"]) == 1
+    assert len(ch_short.detail["chains"][0]["steps"]) == 1
+    assert ch_short.detail["chains"][0]["end_exception"] == "EX3"
+    assert ch_short.detail["chains"][0]["other_ways"] == 1
+
+    # Chain of 1,200 exceptions must not raise RecursionError
+    n = 1200
+    ctrls_1200 = [{"id": f"C{i}"} for i in range(n + 1)]
+    excs_1200 = [
+        {
+            "id": f"EX{i}",
+            "waives": f"C{i}",
+            "scope": ["a1"],
+            "compensated_by": f"C{i + 1}",
+            "approved": "2026-01-01",
+        }
+        for i in range(n)
+    ]
+    r1200 = _reg(controls=ctrls_1200, exceptions=excs_1200)
+    a1200 = analyse(r1200, as_of)
+    ch1200 = next(f for f in a1200.findings if f.code == "CH004" and f.subject == "EX0")
+    assert len(ch1200.detail["chains"][0]["steps"]) == n - 1
+    assert ch1200.detail["chains"][0]["other_ways"] is None

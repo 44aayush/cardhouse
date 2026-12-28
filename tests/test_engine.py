@@ -561,10 +561,15 @@ def test_circles_component_membership_and_effective_filter():
             {"id": "EX-C", "waives": "C3", "scope": ["a1"], "compensated_by": "C4", "approved": "2026-03-01"},
             {"id": "EX-D", "waives": "C4", "scope": ["a1"], "compensated_by": "C3", "approved": "2026-03-01"},
             {"id": "EX-OUTSIDE", "waives": "C1", "scope": ["a1"], "compensated_by": "C3", "approved": "2026-03-01"},
+            # Effective bridges between the two circles: must be filtered out in BOTH adj construction and SCC extraction.
+            {"id": "EX-BRIDGE-12", "waives": "C1", "scope": ["a1"], "compensated_by": {"any": ["C3", "C-OK"]}, "approved": "2026-03-01"},
+            {"id": "EX-BRIDGE-34", "waives": "C3", "scope": ["a1"], "compensated_by": {"any": ["C1", "C-OK"]}, "approved": "2026-03-01"},
         ],
     )
     st = State(r, d)
     assert exception_verdict(st, r.exceptions["EX-EFFECTIVE"]).verdict == "solid"
+    assert exception_verdict(st, r.exceptions["EX-BRIDGE-12"]).verdict == "solid"
+    assert exception_verdict(st, r.exceptions["EX-BRIDGE-34"]).verdict == "solid"
     assert exception_verdict(st, r.exceptions["EX-OUTSIDE"]).verdict == "circular"
     assert circles(st) == [("EX-A", "EX-B"), ("EX-C", "EX-D")]
 

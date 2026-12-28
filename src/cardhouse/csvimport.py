@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from cardhouse.model import RegisterError, parse_expr
+from cardhouse.model import RegisterError, _is_valid_id, parse_expr
 
 FIELDS: tuple[str, ...] = (
     "id",
@@ -47,6 +47,8 @@ DEFAULT_ALIASES: dict[str, tuple[str, ...]] = {
         "compensated by",
         "compensating control",
         "compensating controls",
+        "compensating measures",
+        "mitigating control",
         "compensation",
         "mitigation",
         "safeguard",
@@ -62,6 +64,8 @@ DEFAULT_ALIASES: dict[str, tuple[str, ...]] = {
         "expiration date",
         "expires on",
         "end date",
+        "valid until",
+        "valid to",
     ),
     "closed": ("closed", "closed on", "closed date", "remediated", "remediated on"),
     "ticket": ("ticket", "ticket id", "jira", "issue", "change", "request"),
@@ -84,10 +88,6 @@ class CsvImportError(Exception):
 
 def _normalize_header(name: str) -> str:
     return " ".join(name.replace("_", " ").split()).lower()
-
-
-def _is_valid_id(value: str) -> bool:
-    return bool(value) and not any(ch.isspace() for ch in value) and "@" not in value and value != "*"
 
 
 def _sniff_delimiter(text: str) -> str:
@@ -133,8 +133,8 @@ def _resolve_columns(
     headers: list[str],
     column_map: Mapping[str, str] | None,
     problems: list[str],
-) -> dict[str, tuple[int, str]]:
-    """Map register fields to (column_index, header_name)."""
+) -> tuple[dict[str, tuple[int, str]], list[str]]:
+    """Map register fields to (column_index, header_name) and list ignored columns."""
     resolved: dict[str, tuple[int, str]] = {}
     used_indices: dict[int, str] = {}
     overrides = dict(column_map or {})
@@ -147,15 +147,20 @@ def _resolve_columns(
     for field, target_col in overrides.items():
         if field not in FIELDS:
             continue
-        exact_idx = next((i for i, h in enumerate(headers) if h.strip() == target_col.strip()), None)
-        if exact_idx is None:
+        exact_matches = [i for i, h in enumerate(headers) if h.strip() == target_col.strip()]
+        if not exact_matches:
             norm_target = _normalize_header(target_col)
-            exact_idx = next(
-                (i for i, h in enumerate(headers) if _normalize_header(h) == norm_target), None
-            )
-        if exact_idx is None:
+            exact_matches = [
+                i for i, h in enumerate(headers) if _normalize_header(h) == norm_target
+            ]
+        if not exact_matches:
             problems.append(f"mapped column {target_col!r} for field {field!r} not found in header")
             continue
+        if len(exact_matches) > 1:
+            cols = ", ".join(repr(headers[i]) for i in exact_matches)
+            problems.append(f"multiple columns match {target_col!r} for field {field!r}: {cols}")
+            continue
+        exact_idx = exact_matches[0]
         if exact_idx in used_indices:
             problems.append(
                 f"column {headers[exact_idx]!r} is mapped to both {used_indices[exact_idx]!r} and {field!r}"
@@ -165,23 +170,33 @@ def _resolve_columns(
         used_indices[exact_idx] = field
 
     # Match remaining fields using documented default aliases.
+    ambiguous_fields: set[str] = set()
     for field in FIELDS:
         if field in resolved or field in overrides:
             continue
         aliases = DEFAULT_ALIASES[field]
-        for idx, header in enumerate(headers):
-            if idx in used_indices:
-                continue
-            if _normalize_header(header) in aliases:
-                resolved[field] = (idx, header)
-                used_indices[idx] = field
-                break
+        matches = [
+            (idx, header)
+            for idx, header in enumerate(headers)
+            if idx not in used_indices and _normalize_header(header) in aliases
+        ]
+        if len(matches) > 1:
+            cols = ", ".join(repr(h) for _, h in matches)
+            problems.append(
+                f"multiple columns match field {field!r}: {cols}; use --map {field}=Column"
+            )
+            ambiguous_fields.add(field)
+        elif len(matches) == 1:
+            idx, header = matches[0]
+            resolved[field] = (idx, header)
+            used_indices[idx] = field
 
     for req in sorted(REQUIRED_FIELDS):
-        if req not in resolved and req not in overrides:
+        if req not in resolved and req not in overrides and req not in ambiguous_fields:
             problems.append(f"missing required column for field {req!r}")
 
-    return resolved
+    ignored = [header for idx, header in enumerate(headers) if idx not in used_indices]
+    return resolved, ignored
 
 
 def _parse_iso_date(raw: str, row_num: int, col_name: str, problems: list[str]) -> date | None:
@@ -207,21 +222,34 @@ def parse_csv_text(
     *,
     source: str = "<csv>",
     column_map: Mapping[str, str] | None = None,
+    mapping_out: dict[str, str] | None = None,
+    ignored_out: list[str] | None = None,
 ) -> str:
     """Parse CSV text into a cardhouse exceptions-only YAML document string."""
     stripped = text.lstrip("\ufeff")
     if not stripped.strip():
         raise CsvImportError([f"{source}: CSV file is empty"])
 
-    delimiter = _sniff_delimiter(stripped)
-    reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
-    rows = list(reader)
+    try:
+        delimiter = _sniff_delimiter(stripped)
+        reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
+        rows = list(reader)
+    except csv.Error as exc:
+        raise CsvImportError([f"{source}: {exc}"]) from exc
+
     if not rows or not any(cell.strip() for cell in rows[0]):
         raise CsvImportError([f"{source}: missing CSV header row"])
 
     headers = [h.strip() for h in rows[0]]
     problems: list[str] = []
-    col_map = _resolve_columns(headers, column_map, problems)
+    col_map, ignored_cols = _resolve_columns(headers, column_map, problems)
+    if mapping_out is not None:
+        mapping_out.clear()
+        for field, (_, header) in col_map.items():
+            mapping_out[field] = header
+    if ignored_out is not None:
+        ignored_out.clear()
+        ignored_out.extend(ignored_cols)
 
     records: list[dict[str, Any]] = []
     seen_ids: dict[str, int] = {}
@@ -234,7 +262,12 @@ def parse_csv_text(
         return val, col_name
 
     for row_num, row in enumerate(rows[1:], start=2):
-        if not any(cell.strip() for cell in row):
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        if len(row) != len(headers):
+            problems.append(
+                f"row {row_num}: expected {len(headers)} cells to match header, got {len(row)}"
+            )
             continue
 
         row_ok = True
@@ -408,11 +441,23 @@ def parse_csv_text(
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
-def import_csv(path: str | Path, column_map: Mapping[str, str] | None = None) -> str:
+def import_csv(
+    path: str | Path,
+    column_map: Mapping[str, str] | None = None,
+    *,
+    mapping_out: dict[str, str] | None = None,
+    ignored_out: list[str] | None = None,
+) -> str:
     """Read a UTF-8 CSV file (with or without BOM) and return exceptions YAML."""
     p = Path(path)
     try:
         text = p.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise CsvImportError([f"{p}: {exc}"]) from exc
-    return parse_csv_text(text, source=str(p), column_map=column_map)
+    return parse_csv_text(
+        text,
+        source=str(p),
+        column_map=column_map,
+        mapping_out=mapping_out,
+        ignored_out=ignored_out,
+    )

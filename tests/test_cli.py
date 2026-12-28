@@ -164,3 +164,77 @@ def test_cli_errors_refuse_overwrite_and_broken_pipe(tmp_path, capsys, monkeypat
     monkeypatch.setattr(sys, "stdout", _BrokenStdout())
     assert main(["check", str(reg_file), "--as-of", "2026-06-01"]) == 2
     assert "cardhouse: broken pipe" in capsys.readouterr().err
+
+
+def test_cli_recursive_output_guard_stderr_sanitization_and_import_csv_force(tmp_path, capsys, monkeypatch):
+    # Item 11: recursive register dir refuses -o with .yaml/.yml/.json inside dir (including subdirs)
+    reg_dir = tmp_path / "regdir"
+    (reg_dir / "nested").mkdir(parents=True)
+    (reg_dir / "nested" / "base.yaml").write_text(
+        "version: 1\nassets: [{id: a1}]\ncontrols: [{id: C1}]\nobjectives: [{id: O1, applies_to: [a1], requires: C1}]\n",
+        encoding="utf-8",
+    )
+    prop_file = tmp_path / "prop.yaml"
+    prop_file.write_text("version: 1\nexceptions: []\n", encoding="utf-8")
+
+    assert main(["check", str(reg_dir), "--as-of", "2026-06-01", "-o", str(reg_dir / "out.yaml")]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+    assert main(["check", str(reg_dir), "--as-of", "2026-06-01", "-o", str(reg_dir / "nested" / "out.json")]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+    assert main(["propose", str(reg_dir), "--add", str(prop_file), "-o", str(reg_dir / "new.yml")]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+    assert main(["diff", str(reg_dir), str(reg_dir), "-o", str(reg_dir / "diff.yaml")]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+    assert main(["explain", "O1", str(reg_dir), "-o", str(reg_dir / "exp.yaml")]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+    # Non-register extensions like .txt or .html inside reg_dir are allowed
+    assert main(["check", str(reg_dir), "--as-of", "2026-06-01", "-o", str(reg_dir / "report.txt")]) == 0
+    capsys.readouterr()
+
+    # Item 14: stderr lines are sanitized and every line starts with "cardhouse: "
+    inj_json = tmp_path / "inj.json"
+    inj_json.write_text('{"version": 1, "unknown\\n::error::pwned\\u001b[31m": 1}', encoding="utf-8")
+    assert main(["check", str(inj_json)]) == 2
+    err_lines = capsys.readouterr().err.splitlines()
+    assert err_lines
+    for line in err_lines:
+        assert line.startswith("cardhouse: ")
+        assert "\x1b" not in line
+        assert not line.lstrip().startswith("::")
+
+    # Item 15: import-csv refuses to overwrite existing -o unless --force, and logs mapping + ignored cols
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_text(
+        "Exception ID,Control,Asset,Approved on,Extra Note,Unused Col\n"
+        "EX-1,C1,a1,2026-01-01,hi,ignored\n",
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "out.yaml"
+    out_file.write_text("existing-content", encoding="utf-8")
+    assert main(["import-csv", str(csv_file), "-o", str(out_file)]) == 2
+    assert "--force" in capsys.readouterr().err
+    assert out_file.read_text(encoding="utf-8") == "existing-content"
+
+    assert main(["import-csv", str(csv_file), "-o", str(out_file), "--force"]) == 0
+    err_csv = capsys.readouterr().err
+    assert "mapped id" in err_csv
+    assert "ignored column 'Extra Note'" in err_csv
+    assert "ignored column 'Unused Col'" in err_csv
+    assert "EX-1" in out_file.read_text(encoding="utf-8")
+
+    # Item 13: RecursionError and MemoryError exit 2 cleanly without traceback
+    import cardhouse.cli as cli_mod
+
+    def _raise_rec(*_a, **_kw):
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(cli_mod, "load", _raise_rec)
+    assert main(["check", str(reg_dir)]) == 2
+    assert "cardhouse:" in capsys.readouterr().err
+
+    def _raise_mem(*_a, **_kw):
+        raise MemoryError()
+
+    monkeypatch.setattr(cli_mod, "load", _raise_mem)
+    assert main(["check", str(reg_dir)]) == 2
+    assert "cardhouse: MemoryError" in capsys.readouterr().err

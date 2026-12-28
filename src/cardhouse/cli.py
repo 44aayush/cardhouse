@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import date, datetime
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 import os
@@ -13,8 +14,9 @@ from typing import NoReturn
 
 from cardhouse.csvimport import CsvImportError, import_csv, parse_map_arg
 from cardhouse.findings import LEVEL_ORDER, Analysis, analyse
-from cardhouse.model import RegisterError, load, load_exceptions
+from cardhouse.model import RegisterError, _walk_register_dir, load, load_exceptions
 from cardhouse.report import (
+    _sanitize_text,
     render_comparison,
     render_explain,
     render_html,
@@ -44,8 +46,9 @@ class _CardhouseParser(argparse.ArgumentParser):
 
 
 def _err(message: str) -> None:
+    cleaned = _sanitize_text(message)
     try:
-        sys.stderr.write(f"cardhouse: {message}\n")
+        sys.stderr.write(f"cardhouse: {cleaned}\n")
     except OSError:
         pass
 
@@ -82,13 +85,30 @@ def _collect_input_files(paths: list[str | Path]) -> list[Path]:
         p = Path(raw)
         collected.append(p)
         if p.is_dir():
-            try:
-                for child in sorted(p.iterdir()):
-                    if child.is_file() and child.suffix.lower() in {".yaml", ".yml", ".json"}:
-                        collected.append(child)
-            except OSError:
-                pass
+            collected.extend(_walk_register_dir(p))
     return collected
+
+
+def _path_inside_register_dir(out: Path, input_dir: Path) -> bool:
+    if out.suffix.lower() not in {".yaml", ".yml", ".json"}:
+        return False
+    try:
+        dir_resolved = input_dir.resolve()
+        out_resolved = out.resolve()
+        rel = out_resolved.relative_to(dir_resolved)
+    except (OSError, ValueError):
+        return False
+    if not rel.parts or any(part.startswith(".") for part in rel.parts):
+        return False
+    cur = input_dir
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            if cur.is_symlink() and cur.is_dir():
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _check_output_not_input(output_path: str | None, input_paths: list[str | Path]) -> None:
@@ -109,6 +129,10 @@ def _check_output_not_input(output_path: str | None, input_paths: list[str | Pat
                 same = False
         if same:
             raise ValueError(f"refusing to overwrite input file {output_path}")
+    for raw in input_paths:
+        p = Path(raw)
+        if p.is_dir() and _path_inside_register_dir(out, p):
+            raise ValueError(f"refusing to write register output inside input directory {raw}")
 
 
 def _write_output(content: str, output_path: str | None) -> None:
@@ -273,6 +297,11 @@ def _build_parser() -> _CardhouseParser:
         help="Map a cardhouse field to a CSV column name.",
     )
     p_csv.add_argument("-o", "--output", metavar="FILE", help="Write output YAML to FILE (UTF-8).")
+    p_csv.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing output file.",
+    )
 
     return parser
 
@@ -367,6 +396,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "import-csv":
             _check_output_not_input(args.output, [args.file])
+            if args.output is not None and Path(args.output).exists() and not args.force:
+                _err(f"refusing to overwrite existing file {args.output} (use --force to overwrite)")
+                return 2
             col_map: dict[str, str] = {}
             map_problems: list[str] = []
             for spec in args.map:
@@ -379,8 +411,19 @@ def main(argv: list[str] | None = None) -> int:
             if map_problems:
                 _err_many(map_problems)
                 return 2
-            yaml_out = import_csv(args.file, column_map=col_map)
+            used_map: dict[str, str] = {}
+            ignored_cols: list[str] = []
+            yaml_out = import_csv(
+                args.file,
+                column_map=col_map,
+                mapping_out=used_map,
+                ignored_out=ignored_cols,
+            )
             _write_output(yaml_out, args.output)
+            for field, column in used_map.items():
+                _err(f"mapped {field} <- {column!r}")
+            for column in ignored_cols:
+                _err(f"ignored column {column!r}")
             _err("note: control and asset ids were not validated against a register")
             return 0
 
@@ -396,6 +439,6 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenPipeError:
         _err("broken pipe")
         return 2
-    except (OSError, UnicodeError, ValueError, KeyError) as exc:
-        _err(str(exc))
+    except (OSError, UnicodeError, ValueError, KeyError, RecursionError, csv.Error, MemoryError) as exc:
+        _err(str(exc) or type(exc).__name__)
         return 2

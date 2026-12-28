@@ -117,14 +117,28 @@ def test_expr_helpers_and_deep_nesting():
     assert holds(e, "a1", lambda p: p in truth2)
     assert not holds(e, "a1", lambda p: p in {("C1", "a1"), ("C3", "a1")})
 
-    # Deeply nested expressions should not trigger RecursionError.
-    deep: object = "C1"
-    for _ in range(2500):
-        deep = {"all": [deep]}
-    parsed_deep = parse_expr(deep)
+    # Nesting up to 50 levels succeeds; deeper nesting is rejected clearly.
+    ok_deep: object = "C1"
+    for _ in range(50):
+        ok_deep = {"all": [ok_deep]}
+    parsed_deep = parse_expr(ok_deep)
     assert list(refs(parsed_deep)) == [Ref("C1", None)]
     assert holds(parsed_deep, "a1", lambda p: p == ("C1", "a1"))
     assert render(parsed_deep) == "C1"
+
+    too_deep: object = "C1"
+    for _ in range(51):
+        too_deep = {"all": [too_deep]}
+    with pytest.raises(RegisterError) as info_depth:
+        parse_expr(too_deep)
+    assert "50" in str(info_depth.value)
+
+    way_too_deep: object = "C1"
+    for _ in range(2500):
+        way_too_deep = {"all": [way_too_deep]}
+    with pytest.raises(RegisterError) as info_way_deep:
+        parse_expr(way_too_deep)
+    assert "50" in str(info_way_deep.value)
 
 
 def test_with_exceptions_and_clash():
@@ -531,12 +545,29 @@ def test_load_empty_and_no_objectives(tmp_path: Path):
 
     sub_dir = tmp_path / "with_sub"
     (sub_dir / "nested").mkdir(parents=True)
-    (sub_dir / "nested" / "reg.yaml").write_text("version: 1\n", encoding="utf-8")
-    with pytest.raises(RegisterError) as info_sub:
-        load([sub_dir])
-    msg = str(info_sub.value)
-    assert f"no register files (*.yaml, *.yml, *.json) in {sub_dir}" in msg
-    assert "subdirectories were not searched" in msg
+    (sub_dir / "nested" / "reg.yaml").write_text(
+        "version: 1\nassets:\n  - id: a1\ncontrols:\n  - id: C1\n",
+        encoding="utf-8",
+    )
+    (sub_dir / ".hidden.yaml").write_text("not: valid: yaml: [", encoding="utf-8")
+    (sub_dir / ".hidden_dir").mkdir()
+    (sub_dir / ".hidden_dir" / "bad.yaml").write_text("not: valid: yaml: [", encoding="utf-8")
+    reg_sub = load([sub_dir])
+    assert "a1" in reg_sub.assets and "C1" in reg_sub.controls
+
+    # Symlinked directories are not followed.
+    sym_target = tmp_path / "outside_dir"
+    sym_target.mkdir()
+    (sym_target / "extra.yaml").write_text(
+        "version: 1\nassets:\n  - id: a_sym\n",
+        encoding="utf-8",
+    )
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.mkdir()
+    (sym_parent / "link_dir").symlink_to(sym_target, target_is_directory=True)
+    with pytest.raises(RegisterError) as info_sym:
+        load([sym_parent])
+    assert f"no register files (*.yaml, *.yml, *.json) in {sym_parent}" in str(info_sym.value)
 
     # Register without objectives is allowed
     reg = parse(
@@ -603,3 +634,63 @@ def test_duplicate_controls_in_expression_list_rejected():
         ]
     )
     assert "O1" in ok.objectives
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    [
+        "\x00",    # Cc
+        "\x1b",    # Cc
+        "\u200b",  # Cf
+        "\ufeff",  # Cf
+        "\ue000",  # Co
+        "\ud800",  # Cs
+        "\u2028",  # Zl
+        "\u2029",  # Zp
+    ],
+)
+def test_ids_and_names_reject_control_and_format_categories(bad_char: str):
+    bad_id = f"id{bad_char}x"
+    with pytest.raises(RegisterError):
+        parse([("a.yaml", {"version": 1, "assets": [{"id": bad_id}]})])
+    with pytest.raises(RegisterError):
+        parse([("g.yaml", {"version": 1, "assets": [{"id": "a1", "groups": [bad_id]}]})])
+    with pytest.raises(RegisterError):
+        parse([("c.yaml", {"version": 1, "assets": [{"id": "a1"}], "controls": [{"id": bad_id}]})])
+    with pytest.raises(RegisterError):
+        parse(
+            [
+                (
+                    "o.yaml",
+                    {
+                        "version": 1,
+                        "assets": [{"id": "a1"}],
+                        "controls": [{"id": "C1"}],
+                        "objectives": [{"id": bad_id, "applies_to": ["a1"], "requires": "C1"}],
+                    },
+                )
+            ]
+        )
+    with pytest.raises(RegisterError):
+        parse(
+            [
+                (
+                    "e.yaml",
+                    {
+                        "version": 1,
+                        "assets": [{"id": "a1"}],
+                        "controls": [{"id": "C1"}],
+                        "exceptions": [
+                            {
+                                "id": bad_id,
+                                "waives": "C1",
+                                "scope": ["a1"],
+                                "approved": "2026-01-01",
+                            }
+                        ],
+                    },
+                )
+            ]
+        )
+    with pytest.raises(RegisterError):
+        parse_expr(f"C1@{bad_id}")

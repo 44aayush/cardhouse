@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
@@ -15,6 +16,7 @@ from cardhouse.engine import (
     Reason,
     State,
     Support,
+    _eval_compiled,
     blame,
     circles,
     exception_verdict,
@@ -22,7 +24,7 @@ from cardhouse.engine import (
     objective_verdicts,
     support,
 )
-from cardhouse.model import Exc, Register, holds, refs, render
+from cardhouse.model import Exc, Register, refs, render
 from cardhouse.timeline import Change, given_up_by, timeline
 
 LEVEL_ORDER: dict[str, int] = {"error": 0, "warning": 1, "note": 2}
@@ -104,92 +106,160 @@ def format_reason(register: Register, reason: Reason) -> str:
     return f"{ctrl_str} on {asset_str} is unavailable"
 
 
+_MAX_EXACT_CHAIN_WAYS = 10_000
+
+
 def _chained_paths_for_exc(
     state: State,
     register: Register,
     exc: Exc,
     ev: ExcVerdict,
 ) -> list[dict[str, Any]]:
-    """Build structured reliance paths for a chained exception."""
+    """Build one shortest reliance path per chained asset using iterative linear-time BFS."""
+    cache = state._cache  # noqa: SLF001
+    dir_arr = state._dir_arr  # noqa: SLF001
     paths: list[dict[str, Any]] = []
+
     for asset_id, asset_verdict in ev.by_asset.items():
         if asset_verdict != "chained":
             continue
-        _collect_chain_paths(
-            state=state,
-            register=register,
-            exc=exc,
-            asset_id=asset_id,
-            ev_reasons=ev.reasons.get(asset_id, ()),
-            steps=[],
-            visited={(exc.id, asset_id)},
-            out=paths,
+
+        root = (exc.id, asset_id)
+        q: deque[tuple[Exc, str]] = deque([(exc, asset_id)])
+        visited: set[tuple[str, str]] = {root}
+        parent: dict[tuple[str, str], tuple[tuple[str, str], str, str, str]] = {}
+        adj: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        solid_nodes: set[tuple[str, str]] = set()
+        first_solid: tuple[str, str] | None = None
+
+        while q:
+            cur_exc, cur_asset = q.popleft()
+            u = (cur_exc.id, cur_asset)
+            if u in solid_nodes or cur_exc.compensated_by is None:
+                continue
+
+            adj_u: list[tuple[str, str]] = []
+            seen_pairs: set[Pair] = set()
+            for r in refs(cur_exc.compensated_by):
+                pair = (r.control, r.asset if r.asset is not None else cur_asset)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                if state.direct(pair) or not state.waivers(pair) or not state.effective(pair):
+                    continue
+                ctrl_id, target_asset = pair
+                for waiver in state.waivers(pair):
+                    if waiver.compensated_by is None:
+                        continue
+                    v = (waiver.id, target_asset)
+                    adj_u.append(v)
+                    if v not in visited:
+                        visited.add(v)
+                        parent[v] = (u, ctrl_id, target_asset, waiver.id)
+                        w_node = cache.get_exc_comp_compiled(waiver, target_asset)
+                        if _eval_compiled(w_node, dir_arr):
+                            solid_nodes.add(v)
+                            if first_solid is None:
+                                first_solid = v
+                        else:
+                            q.append((waiver, target_asset))
+            adj[u] = adj_u
+
+        if first_solid is None:
+            continue
+
+        rev_steps: list[dict[str, str]] = []
+        cur_node = first_solid
+        while cur_node != root:
+            prev_node, ctrl_id, target_asset, to_exc_id = parent[cur_node]
+            rev_steps.append(
+                {
+                    "from_exception": prev_node[0],
+                    "from_asset": prev_node[1],
+                    "control": ctrl_id,
+                    "asset": target_asset,
+                    "to_exception": to_exc_id,
+                }
+            )
+            cur_node = prev_node
+        rev_steps.reverse()
+
+        rev_adj: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for u, vs in adj.items():
+            for v in vs:
+                rev_adj.setdefault(v, []).append(u)
+
+        can_reach_solid: set[tuple[str, str]] = set(solid_nodes)
+        rq: deque[tuple[str, str]] = deque(solid_nodes)
+        while rq:
+            v = rq.popleft()
+            for u in rev_adj.get(v, ()):
+                if u not in can_reach_solid:
+                    can_reach_solid.add(u)
+                    rq.append(u)
+
+        adj_good: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        in_deg: dict[tuple[str, str], int] = {u: 0 for u in can_reach_solid}
+        for u in can_reach_solid:
+            if u in solid_nodes:
+                adj_good[u] = []
+                continue
+            targets = [v for v in adj.get(u, ()) if v in can_reach_solid]
+            adj_good[u] = targets
+            for v in targets:
+                in_deg[v] += 1
+
+        kq: deque[tuple[str, str]] = deque(u for u, deg in in_deg.items() if deg == 0)
+        topo: list[tuple[str, str]] = []
+        while kq:
+            u = kq.popleft()
+            topo.append(u)
+            for v in adj_good[u]:
+                in_deg[v] -= 1
+                if in_deg[v] == 0:
+                    kq.append(v)
+
+        other_ways: int | str | None
+        if len(topo) < len(can_reach_solid):
+            other_ways = "many"
+        else:
+            ways: dict[tuple[str, str], int] = {}
+            for u in reversed(topo):
+                if u in solid_nodes:
+                    ways[u] = 1
+                else:
+                    total = sum(ways[v] for v in adj_good[u])
+                    ways[u] = min(_MAX_EXACT_CHAIN_WAYS + 1, total)
+            total_ways = ways.get(root, 1)
+            if total_ways <= 1:
+                other_ways = None
+            elif total_ways <= _MAX_EXACT_CHAIN_WAYS:
+                other_ways = total_ways - 1
+            else:
+                other_ways = "many"
+
+        end_exc = register.exceptions[first_solid[0]]
+        end_asset = first_solid[1]
+        assert end_exc.compensated_by is not None
+        paths.append(
+            {
+                "root_exception": exc.id,
+                "root_asset": asset_id,
+                "steps": tuple(rev_steps),
+                "end_exception": end_exc.id,
+                "end_asset": end_asset,
+                "end_expression": render(end_exc.compensated_by),
+                "end_controls": tuple(
+                    dict.fromkeys(
+                        (r.control, r.asset if r.asset is not None else end_asset)
+                        for r in refs(end_exc.compensated_by)
+                        if state.direct((r.control, r.asset if r.asset is not None else end_asset))
+                    )
+                ),
+                "other_ways": other_ways,
+            }
         )
     return paths
-
-
-def _collect_chain_paths(
-    *,
-    state: State,
-    register: Register,
-    exc: Exc,
-    asset_id: str,
-    ev_reasons: tuple[Reason, ...],
-    steps: list[dict[str, str]],
-    visited: set[tuple[str, str]],
-    out: list[dict[str, Any]],
-) -> None:
-    waived_reasons = [
-        r for r in ev_reasons if r.kind == "waived" and state.effective(r.pair)
-    ]
-    if not waived_reasons:
-        return
-
-    for reason in waived_reasons:
-        ctrl_id, target_asset = reason.pair
-        for waiver in state.waivers(reason.pair):
-            if waiver.compensated_by is None:
-                continue
-            if not holds(waiver.compensated_by, target_asset, state.effective):
-                continue
-            next_step = {
-                "from_exception": exc.id,
-                "from_asset": asset_id,
-                "control": ctrl_id,
-                "asset": target_asset,
-                "to_exception": waiver.id,
-            }
-            new_steps = [*steps, next_step]
-            if holds(waiver.compensated_by, target_asset, state.direct):
-                out.append(
-                    {
-                        "root_exception": new_steps[0]["from_exception"],
-                        "root_asset": new_steps[0]["from_asset"],
-                        "steps": tuple(new_steps),
-                        "end_exception": waiver.id,
-                        "end_asset": target_asset,
-                        "end_expression": render(waiver.compensated_by),
-                        "end_controls": tuple(
-                            dict.fromkeys(
-                                (r.control, r.asset if r.asset is not None else target_asset)
-                                for r in refs(waiver.compensated_by)
-                                if state.direct((r.control, r.asset if r.asset is not None else target_asset))
-                            )
-                        ),
-                    }
-                )
-            elif (waiver.id, target_asset) not in visited:
-                sub_ev = exception_verdict(state, waiver)
-                _collect_chain_paths(
-                    state=state,
-                    register=register,
-                    exc=waiver,
-                    asset_id=target_asset,
-                    ev_reasons=sub_ev.reasons.get(target_asset, ()),
-                    steps=new_steps,
-                    visited=visited | {(waiver.id, target_asset)},
-                    out=out,
-                )
 
 
 def analyse(
@@ -228,14 +298,23 @@ def analyse(
         blames[(ov.objective, ov.asset)] = b
         obj = register.objectives[ov.objective]
         subject = f"{ov.objective}@{ov.asset}"
-        given_up = given_up_by(register, b)
+        given_up = given_up_by(register, b, as_of)
 
         if given_up:
             who = ", ".join(_exc_label(register, eid) for eid in given_up)
+            other_sets = tuple(g for g in b.breaking if not (len(g) == 1 and g[0] in given_up))
             msg = (
                 f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
                 f"is given up knowingly by {who}."
             )
+            if other_sets:
+                other_text = " or ".join(
+                    _exc_label(register, g[0])
+                    if len(g) == 1
+                    else "(" + " and ".join(_exc_label(register, eid) for eid in g) + ")"
+                    for g in other_sets
+                )
+                msg += f" Would also be lost because of {other_text}."
             findings.append(
                 Finding(
                     code="CH009",
@@ -257,11 +336,29 @@ def analyse(
                 )
             )
         else:
+            expired_acceptances = [
+                register.exceptions[g[0]]
+                for g in b.breaking
+                if len(g) == 1
+                and register.exceptions[g[0]].compensated_by is None
+                and register.exceptions[g[0]].expires is not None
+                and as_of > register.exceptions[g[0]].expires
+            ]
             if b.baseline_lost:
                 missing_text = "; ".join(format_reason(register, r) for r in ov.missing)
                 msg = (
                     f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
                     f"is lost: {missing_text}."
+                )
+            elif expired_acceptances:
+                ended = "; ".join(
+                    f"the acceptance ({_exc_label(register, e.id)}) ended on {e.expires.isoformat()}"
+                    for e in expired_acceptances
+                    if e.expires is not None
+                )
+                msg = (
+                    f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                    f"is lost ({ended})."
                 )
             elif b.joint:
                 msg = (
@@ -482,7 +579,7 @@ def analyse(
                 assume_lapse=assume_lapse,
                 state=fstate,
             )
-            given_up = given_up_by(register, fb)
+            given_up = given_up_by(register, fb, ch.date)
             obj = register.objectives[obj_id]
             causes = "; ".join(ch.events)
             if given_up:

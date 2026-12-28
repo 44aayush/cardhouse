@@ -26,8 +26,10 @@ def test_council_text_markdown_html_json_and_explain():
     # Text report
     txt = render_text(analysis, reg)
     assert "2 of 9 protections are gone once all 9 open exceptions are taken together." in txt
-    assert "1 protection was given up knowingly (not counted above)." in txt
+    assert "1 more was given up knowingly. 6 hold. 2 of those hold only through substitutes." in txt
+    assert "1 more was given up knowingly. 6 hold." in txt
     assert "No single exception does this. It takes these together:" in txt
+    assert "relying on Web application firewall (C-WAF) on Internet gateway (edge-gateway), which EX-121 sets aside" in " ".join(txt.split())
     assert "They vouch for each other: EX-101 relies on what EX-114 sets aside, and the other way round." in txt
     assert "To restore it, close EX-101 or EX-114." in txt
     assert "To restore it, close EX-107 or EX-121." in txt
@@ -49,7 +51,8 @@ def test_council_text_markdown_html_json_and_explain():
     # Markdown report
     md = render_markdown(analysis, reg)
     assert "## Lost" in md
-    assert "2 of 9 protections are gone" in md
+    assert "2 of 9 protections are gone once all 9 open exceptions are taken together." in md
+    assert "1 more was given up knowingly. 6 hold." in md
 
     # HTML report
     html_out = render_html(analysis, reg)
@@ -193,13 +196,14 @@ def test_untrusted_string_injection_sanitized_in_all_formats():
         assert "Evil # Heading" in output
         assert "Boss Line" in output
 
-    # Markdown: dangerous characters escaped, no unescaped <script>, link, image, table, heading, mention
+    # Markdown: dangerous characters and autolink triggers escaped
     md = render_markdown(a, r)
     assert "\x1b" not in md
     assert "<script>" not in md
     assert r"\<script\>" in md
     assert "[click](https://evil.test)" not in md
-    assert r"\[click\]\(https://evil.test\)" in md
+    assert "https://evil.test" not in md
+    assert r"\[click\]\(https\://evil.test\)" in md
     assert "![img](x)" not in md
     assert r"\@boss" in md
     assert not any(line.startswith("# Heading") for line in md.splitlines())
@@ -210,9 +214,11 @@ def test_untrusted_string_injection_sanitized_in_all_formats():
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
     assert "\x1b" not in html_out
 
-    # JSON: ensure_ascii=False preserves café
+    # JSON: ensure_ascii=True escapes non-ASCII while decoding cleanly
     json_out = render_json(a, r)
-    assert "café" in json_out
+    assert "caf\\u00e9" in json_out
+    assert "café" not in json_out
+    assert json.loads(json_out)["objectives"][0]["asset_title"] == "Asset <1> & café"
     assert re.search(r'"version": 1', json_out)
 
 
@@ -368,3 +374,361 @@ def test_report_no_objectives_needs_fix_lapsed_html_and_comparison():
     assert cmp_json["worse"][0]["before"] == "none"
     assert cmp_json["dropped"] == [{"objective": "O1", "title": "", "asset": "a2", "asset_title": ""}]
     assert cmp_json["redefined"] == ["O1"]
+
+
+def test_review_repros_c1_c2_c3_c4_and_formatting():
+    as_of = date(2026, 3, 1)
+
+    # c1: single protection given up knowingly must never say "holds"
+    c1 = parse(
+        [
+            (
+                "c1.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+                    "exceptions": [
+                        {
+                            "id": "E1",
+                            "waives": "C1",
+                            "scope": ["a1"],
+                            "approved": "2026-01-01",
+                            "expires": "2027-01-01",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    a_c1 = analyse(c1, as_of)
+    for rendered in (render_text(a_c1, c1), render_markdown(a_c1, c1), render_html(a_c1, c1)):
+        assert "1 of 1 protection was given up knowingly." in rendered
+        assert "1 protection holds" not in rendered
+
+    # Partial hold + given up (no lost)
+    r_part = parse(
+        [
+            (
+                "part.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}, {"id": "C3"}],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a1"], "requires": "C1"},
+                        {"id": "O2", "applies_to": ["a1"], "requires": "C2"},
+                        {"id": "O3", "applies_to": ["a1"], "requires": "C3"},
+                    ],
+                    "exceptions": [
+                        {"id": "E1", "waives": "C1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2027-01-01"}
+                    ],
+                },
+            )
+        ]
+    )
+    a_part = analyse(r_part, as_of)
+    assert "2 of 3 protections hold. 1 was given up knowingly." in render_text(a_part, r_part)
+
+    # c2: rendered expressions keep parentheses for nested conditions in titles too
+    c2 = parse(
+        [
+            (
+                "c2.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [
+                        {"id": "MFA", "title": "Multi-factor"},
+                        {"id": "VPN", "title": "Staff VPN"},
+                        {"id": "IPALLOW", "title": "IP allowlist"},
+                        {"id": "P"},
+                    ],
+                    "objectives": [
+                        {
+                            "id": "O1",
+                            "applies_to": ["a1"],
+                            "requires": {"all": ["MFA", {"any": ["VPN", "IPALLOW"]}]},
+                        }
+                    ],
+                    "exceptions": [
+                        {
+                            "id": "E1",
+                            "waives": "P",
+                            "scope": ["a1"],
+                            "approved": "2026-01-01",
+                            "expires": "2027-01-01",
+                            "compensated_by": {"all": ["MFA", {"any": ["VPN", "IPALLOW"]}]},
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    a_c2 = analyse(c2, as_of)
+    exp_c2_exc = render_explain(a_c2, c2, "E1")
+    exp_c2_obj = render_explain(a_c2, c2, "O1")
+    expected_nested = "Multi-factor (MFA) and (Staff VPN (VPN) or IP allowlist (IPALLOW))"
+    assert expected_nested in " ".join(exp_c2_exc.split())
+    assert expected_nested in " ".join(exp_c2_obj.split())
+
+    # c3: void exception on [a1, a2] with O1 only on [a1] states reason in Lost for a1 and lists a2 separately
+    c3 = parse(
+        [
+            (
+                "c3.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}],
+                    "controls": [{"id": "C1"}, {"id": "C2", "status": "failed"}, {"id": "C3"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+                    "exceptions": [
+                        {
+                            "id": "E1",
+                            "waives": "C1",
+                            "scope": ["a1", "a2"],
+                            "approved": "2026-01-01",
+                            "expires": "2027-01-01",
+                            "compensated_by": "C2",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    a_c3 = analyse(c3, as_of)
+    for fmt_out in (render_text(a_c3, c3), render_markdown(a_c3, c3), render_html(a_c3, c3)):
+        flat = " ".join(fmt_out.split())
+        assert "which is failed" in flat
+        assert "Exceptions whose safeguard is not really there" in flat
+        assert "E1 on a2" in flat
+
+    # c4: several breaking sets never merged across text, markdown, html, explain, and compare
+    c4_before = parse(
+        [
+            (
+                "c4b.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "P1"}, {"id": "P2"}, {"id": "Q1"}, {"id": "Q2"}, {"id": "S"}],
+                    "objectives": [
+                        {
+                            "id": "O1",
+                            "applies_to": ["a1"],
+                            "requires": {"all": [{"any": ["P1", "P2"]}, {"any": ["Q1", "Q2"]}]},
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    c4 = parse(
+        [
+            (
+                "c4.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "P1"}, {"id": "P2"}, {"id": "Q1"}, {"id": "Q2"}, {"id": "S"}],
+                    "objectives": [
+                        {
+                            "id": "O1",
+                            "applies_to": ["a1"],
+                            "requires": {"all": [{"any": ["P1", "P2"]}, {"any": ["Q1", "Q2"]}]},
+                        }
+                    ],
+                    "exceptions": [
+                        {"id": "E-P1", "waives": "P1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2027-01-01"},
+                        {"id": "E-P2", "waives": "P2", "scope": ["a1"], "approved": "2026-01-01", "expires": "2027-01-01"},
+                        {"id": "E-Q1", "waives": "Q1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2027-01-01"},
+                        {"id": "E-Q2", "waives": "Q2", "scope": ["a1"], "approved": "2026-01-01", "expires": "2027-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    a_c4 = analyse(c4, as_of)
+    cmp_c4 = compare(c4_before, c4, as_of, 30)
+    for out_c4 in (
+        render_text(a_c4, c4),
+        render_markdown(a_c4, c4),
+        render_html(a_c4, c4),
+        render_explain(a_c4, c4, "O1"),
+        render_comparison(cmp_c4, c4_before, c4, as_of, 30, "text"),
+        render_comparison(cmp_c4, c4_before, c4, as_of, 30, "markdown"),
+    ):
+        assert "It takes these together:" in out_c4
+        assert "Or:" in out_c4
+        assert "E-P1, E-P2, E-Q1, E-Q2" not in out_c4
+
+    # Mixed single + pair breaking sets
+    r_mix = parse(
+        [
+            (
+                "mix.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}, {"id": "C3"}, {"id": "C4", "status": "failed"}],
+                    "objectives": [
+                        {
+                            "id": "O1",
+                            "applies_to": ["a1"],
+                            "requires": {"all": ["C1", {"any": ["C2", "C3"]}]},
+                        }
+                    ],
+                    "exceptions": [
+                        {"id": "EX-1", "waives": "C1", "scope": ["a1"], "compensated_by": "C4", "approved": "2026-01-01"},
+                        {"id": "EX-2", "waives": "C2", "scope": ["a1"], "approved": "2026-01-01"},
+                        {"id": "EX-3", "waives": "C3", "scope": ["a1"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    a_mix = analyse(r_mix, as_of)
+    txt_mix = render_text(a_mix, r_mix)
+    assert "EX-1 alone is enough:" in txt_mix
+    assert "Or:" in txt_mix
+    assert "It takes these together:" in txt_mix
+
+
+def test_markdown_autolinks_workflow_lines_and_comparison_report_regressions():
+    as_of = date(2026, 3, 1)
+
+    # Item 7 + Item 14: bare URLs, www., email, @mentions, and no line starting with "::" after trimming
+    r_sec = parse(
+        [
+            (
+                "sec.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1", "title": "Visit https://evil.test http://x.test www.evil.test café"}],
+                    "controls": [
+                        {"id": "C1", "title": "Contact sec@evil.test or @secadmin"},
+                        {"id": "C2", "status": "failed", "title": "Check " + ("word " * 14) + "::error::forged"},
+                    ],
+                    "objectives": [
+                        {"id": "O1", "title": "::error::header", "applies_to": ["a1"], "requires": "C1"}
+                    ],
+                    "exceptions": [
+                        {
+                            "id": "::EX-1",
+                            "title": "See www.bad.example and admin@bad.example",
+                            "waives": "C1",
+                            "scope": ["a1"],
+                            "compensated_by": "C2",
+                            "approved": "2026-01-01",
+                            "expires": "2027-01-01",
+                        }
+                    ],
+                },
+            )
+        ]
+    )
+    a_sec = analyse(r_sec, as_of)
+    md_sec = render_markdown(a_sec, r_sec)
+    txt_sec = render_text(a_sec, r_sec)
+    exp_sec = render_explain(a_sec, r_sec, "::EX-1")
+
+    assert "https://evil.test" not in md_sec
+    assert "http://x.test" not in md_sec
+    assert "www.evil.test" not in md_sec
+    assert "www.bad.example" not in md_sec
+    assert "sec@evil.test" not in md_sec
+    assert "admin@bad.example" not in md_sec
+    assert r"\@secadmin" in md_sec
+    assert r"www\.evil.test" in md_sec
+    assert r"sec\@evil\.test" in md_sec
+
+    for output in (txt_sec, md_sec, exp_sec):
+        for line in output.splitlines():
+            assert not line.lstrip().startswith("::")
+
+    # Item 5: expired acceptance in CH001 report + CH009 line naming other breaking sets
+    r_5 = parse(
+        [
+            (
+                "r5.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}, {"id": "C3"}, {"id": "C4", "status": "failed"}],
+                    "objectives": [
+                        {"id": "O-EXP", "applies_to": ["a1"], "requires": "C1"},
+                        {"id": "O-CH9", "applies_to": ["a1"], "requires": ["C2", "C3"]},
+                    ],
+                    "exceptions": [
+                        {"id": "EX-OLD", "waives": "C1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2026-02-01"},
+                        {"id": "EX-ACC", "waives": "C2", "scope": ["a1"], "approved": "2026-01-01", "expires": "2026-06-01"},
+                        {"id": "EX-ALT", "waives": "C3", "scope": ["a1"], "compensated_by": "C4", "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    a_5 = analyse(r_5, as_of)
+    txt_5 = render_text(a_5, r_5)
+    assert "the acceptance ended on 2026-02-01" in " ".join(txt_5.split())
+    assert "Also broken by: EX-ALT." in " ".join(txt_5.split())
+
+    # Item 8 & 10: render_comparison for deleted, removed_assets, narrowed, fixed_lost_again, ensure_ascii=True
+    b_cmp = parse(
+        [
+            (
+                "bc.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1", "title": "café"}, {"id": "a2"}],
+                    "controls": [{"id": "C1", "status": "failed"}, {"id": "C2", "until": "2026-03-15"}, {"id": "C3"}],
+                    "objectives": [
+                        {"id": "O1", "applies_to": ["a1"], "requires": "C1"},
+                        {"id": "O2", "applies_to": ["a2"], "requires": "C3"},
+                    ],
+                    "exceptions": [
+                        {"id": "EX-DEL", "waives": "C3", "scope": ["a1"], "approved": "2026-01-01"},
+                        {"id": "EX-NAR", "waives": ["C1", "C3"], "scope": ["a1"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    a_cmp = parse(
+        [
+            (
+                "ac.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1", "title": "café"}],
+                    "controls": [{"id": "C1", "status": "in_force"}, {"id": "C2", "until": "2026-03-15"}, {"id": "C3"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+                    "exceptions": [
+                        {"id": "EX-NAR", "waives": ["C3"], "scope": ["a1"], "approved": "2026-01-01"},
+                        {"id": "EX-TEMP", "waives": "C1", "scope": ["a1"], "compensated_by": "C2", "approved": "2026-03-05"},
+                    ],
+                },
+            )
+        ]
+    )
+    cmp_res = compare(b_cmp, a_cmp, as_of, 30)
+    txt_cmp = render_comparison(cmp_res, b_cmp, a_cmp, as_of, 30, "text")
+    md_cmp = render_comparison(cmp_res, b_cmp, a_cmp, as_of, 30, "markdown")
+    json_cmp_raw = render_comparison(cmp_res, b_cmp, a_cmp, as_of, 30, "json")
+    assert "caf\\u00e9" in json_cmp_raw
+    assert "café" not in json_cmp_raw
+    json_cmp = json.loads(json_cmp_raw)
+    assert json_cmp["bad"] is True
+    assert json_cmp["deleted"][0]["exception"] == "EX-DEL"
+    assert json_cmp["removed_assets"][0]["asset"] == "a2"
+    assert json_cmp["narrowed"] == [{"exception": "EX-NAR", "control": "C1", "asset": "a1"}]
+    assert json_cmp["fixed"][0]["lost_again"] == "2026-03-15"
+
+    for out_s in (txt_cmp, md_cmp):
+        flat = " ".join(out_s.split())
+        assert "No new unaccepted losses" not in flat
+        assert "EX-DEL" in flat and "deleted" in flat.lower()
+        assert "a2" in flat
+        assert "EX-NAR" in flat
+        assert "will be lost again on 2026-03-15" in flat

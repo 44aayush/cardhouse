@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 
 import yaml
 
@@ -174,11 +175,18 @@ def _safe_repr(value: object, limit: int = 80) -> str:
     return text
 
 
+_BAD_ID_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
+
+
+def _has_bad_id_char(value: str) -> bool:
+    return any(ch.isspace() or unicodedata.category(ch) in _BAD_ID_CATEGORIES for ch in value)
+
+
 def _is_valid_id(value: object) -> bool:
     return (
         isinstance(value, str)
         and len(value) > 0
-        and not any(ch.isspace() for ch in value)
+        and not _has_bad_id_char(value)
         and "@" not in value
         and value != "*"
         and not _has_surrogate(value)
@@ -186,7 +194,7 @@ def _is_valid_id(value: object) -> bool:
 
 
 def _parse_ref_str(raw: str, ctx: str) -> Ref:
-    if not raw or any(ch.isspace() for ch in raw) or _has_surrogate(raw):
+    if not raw or _has_bad_id_char(raw) or _has_surrogate(raw):
         raise RegisterError([f"{ctx}: invalid control reference {_safe_repr(raw)}"])
     if "@" in raw:
         parts = raw.split("@")
@@ -198,14 +206,17 @@ def _parse_ref_str(raw: str, ctx: str) -> Ref:
     return Ref(control=raw, asset=None)
 
 
+_MAX_EXPR_DEPTH = 50
+
+
 def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
     """Parse a raw YAML/JSON expression into a Ref or AtLeast AST."""
-    work: list[tuple[str, Any]] = [("parse", raw)]
+    work: list[tuple[str, Any, int]] = [("parse", raw, 0)]
     results: list[Expr] = []
     nodes = 0
 
     while work:
-        op, payload = work.pop()
+        op, payload, depth = work.pop()
         if op == "build":
             n, count = payload
             items = tuple(results[-count:])
@@ -231,25 +242,40 @@ def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
         elif isinstance(node, list):
             if not node:
                 raise RegisterError([f"{_ctx}: expression list must not be empty"])
-            work.append(("build", (len(node), len(node))))
+            next_depth = depth + 1
+            if next_depth > _MAX_EXPR_DEPTH:
+                raise RegisterError(
+                    [f"{_ctx}: expression exceeds maximum nesting depth of {_MAX_EXPR_DEPTH}"]
+                )
+            work.append(("build", (len(node), len(node)), depth))
             for child in reversed(node):
-                work.append(("parse", child))
+                work.append(("parse", child, next_depth))
         elif isinstance(node, Mapping):
             keys = set(node.keys())
             if keys == {"all"}:
                 items = node["all"]
                 if not isinstance(items, list) or not items:
                     raise RegisterError([f"{_ctx}: 'all' must be a non-empty list"])
-                work.append(("build", (len(items), len(items))))
+                next_depth = depth + 1
+                if next_depth > _MAX_EXPR_DEPTH:
+                    raise RegisterError(
+                        [f"{_ctx}: expression exceeds maximum nesting depth of {_MAX_EXPR_DEPTH}"]
+                    )
+                work.append(("build", (len(items), len(items)), depth))
                 for child in reversed(items):
-                    work.append(("parse", child))
+                    work.append(("parse", child, next_depth))
             elif keys == {"any"}:
                 items = node["any"]
                 if not isinstance(items, list) or not items:
                     raise RegisterError([f"{_ctx}: 'any' must be a non-empty list"])
-                work.append(("build", (1, len(items))))
+                next_depth = depth + 1
+                if next_depth > _MAX_EXPR_DEPTH:
+                    raise RegisterError(
+                        [f"{_ctx}: expression exceeds maximum nesting depth of {_MAX_EXPR_DEPTH}"]
+                    )
+                work.append(("build", (1, len(items)), depth))
                 for child in reversed(items):
-                    work.append(("parse", child))
+                    work.append(("parse", child, next_depth))
             elif keys == {"at_least", "of"}:
                 n = node["at_least"]
                 items = node["of"]
@@ -261,9 +287,14 @@ def parse_expr(raw: object, *, _ctx: str = "expression") -> Expr:
                     raise RegisterError(
                         [f"{_ctx}: 'at_least' ({_safe_repr(n)}) must be between 1 and {len(items)}"]
                     )
-                work.append(("build", (n, len(items))))
+                next_depth = depth + 1
+                if next_depth > _MAX_EXPR_DEPTH:
+                    raise RegisterError(
+                        [f"{_ctx}: expression exceeds maximum nesting depth of {_MAX_EXPR_DEPTH}"]
+                    )
+                work.append(("build", (n, len(items)), depth))
                 for child in reversed(items):
-                    work.append(("parse", child))
+                    work.append(("parse", child, next_depth))
             else:
                 key_list = ", ".join(sorted(_safe_repr(k) for k in keys))
                 raise RegisterError([f"{_ctx}: invalid expression mapping keys [{key_list}]"])
@@ -316,7 +347,7 @@ def holds(expr: Expr, asset: str, pred: Callable[[tuple[str, str]], bool]) -> bo
     return False
 
 
-def render(expr: Expr) -> str:
+def render(expr: Expr, *, format_ref: Callable[[Ref], str] | None = None) -> str:
     """Render an expression into human-readable text."""
     work: list[tuple[str, Any]] = [("visit", expr)]
     results: list[tuple[str, str]] = []
@@ -326,7 +357,10 @@ def render(expr: Expr) -> str:
         if op == "visit":
             node: Expr = payload
             if isinstance(node, Ref):
-                txt = node.control if node.asset is None else f"{node.control}@{node.asset}"
+                if format_ref is not None:
+                    txt = format_ref(node)
+                else:
+                    txt = node.control if node.asset is None else f"{node.control}@{node.asset}"
                 results.append((txt, "ref"))
             else:
                 work.append(("build", (node.n, len(node.items))))
@@ -1058,6 +1092,36 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
     )
 
 
+def _walk_register_dir(root: Path, problems: list[str] | None = None) -> list[Path]:
+    """Recursively find register files under root, skipping dot names and symlinked dirs."""
+    matched: list[Path] = []
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError as exc:
+            if problems is not None:
+                problems.append(f"{cur}: {exc}")
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_symlink() and entry.is_dir():
+                    continue
+                if entry.is_dir():
+                    subdirs.append(entry)
+                elif entry.is_file() and entry.suffix.lower() in {".yaml", ".yml", ".json"}:
+                    matched.append(entry)
+            except OSError as exc:
+                if problems is not None:
+                    problems.append(f"{entry}: {exc}")
+        stack.extend(reversed(subdirs))
+    return sorted(matched)
+
+
 def _expand_paths(paths: Iterable[str | Path], problems: list[str]) -> list[Path]:
     files: list[Path] = []
     for raw in paths:
@@ -1065,22 +1129,10 @@ def _expand_paths(paths: Iterable[str | Path], problems: list[str]) -> list[Path
         if not p.exists():
             problems.append(f"{p}: path does not exist")
         elif p.is_dir():
-            try:
-                children = list(p.iterdir())
-            except OSError as exc:
-                problems.append(f"{p}: {exc}")
-                continue
-            matched = sorted(
-                child
-                for child in children
-                if child.is_file() and child.suffix.lower() in {".yaml", ".yml", ".json"}
-            )
-            if not matched:
-                has_subdirs = any(child.is_dir() for child in children)
-                msg = f"no register files (*.yaml, *.yml, *.json) in {p}"
-                if has_subdirs:
-                    msg += " (subdirectories were not searched)"
-                problems.append(msg)
+            start_problems = len(problems)
+            matched = _walk_register_dir(p, problems)
+            if not matched and len(problems) == start_problems:
+                problems.append(f"no register files (*.yaml, *.yml, *.json) in {p}")
             files.extend(matched)
         elif p.is_file():
             files.append(p)

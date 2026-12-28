@@ -20,7 +20,7 @@ Part of the output:
 
 ```text
 2 of 9 protections are gone once all 9 open exceptions are taken together.
-1 protection was given up knowingly (not counted above).
+1 more was given up knowingly. 6 hold. 2 of those hold only through substitutes.
 As of 2026-12-28 (looking ahead 365 days).
 
 Lost
@@ -29,10 +29,10 @@ Lost
   No single exception does this. It takes these together:
   * EX-101 (Payroll software does not support MFA), owner: Finance IT, approved by CISO on
     2026-02-10; sets aside Multi-factor sign-in for administrators (C-MFA), relying on Reachable
-    only over the staff VPN (C-VPN).
+    only over the staff VPN (C-VPN), which EX-114 sets aside.
   * EX-114 (Payroll vendor connects without our VPN for support), owner: Procurement, approved by
     Head of IT on 2026-07-03; sets aside Reachable only over the staff VPN (C-VPN), relying on
-    Multi-factor sign-in for administrators (C-MFA).
+    Multi-factor sign-in for administrators (C-MFA), which EX-101 sets aside.
   They vouch for each other: EX-101 relies on what EX-114 sets aside, and the other way round.
   To restore it, close EX-101 or EX-114.
 ...

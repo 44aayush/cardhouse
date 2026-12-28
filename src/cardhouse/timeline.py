@@ -38,6 +38,10 @@ class Comparison:
     dropped: tuple[tuple[str, str], ...]
     redefined: tuple[str, ...]
     bad: bool
+    deleted: tuple[str, ...] = ()
+    removed_assets: tuple[str, ...] = ()
+    narrowed: tuple[tuple[str, str, str], ...] = ()
+    fixed_lost_again: tuple[tuple[str, str, date], ...] = ()
 
 
 def _clamp_end(as_of: date, horizon_days: int) -> date:
@@ -138,6 +142,7 @@ def timeline(
 def given_up_by(
     register: Register,
     blame_or_breaking: Blame | tuple[tuple[str, ...], ...],
+    d: date | None = None,
 ) -> tuple[str, ...]:
     """Return sorted ids of single uncompensated exceptions that alone break the objective."""
     breaking = (
@@ -150,6 +155,8 @@ def given_up_by(
         if len(group) == 1:
             exc = register.exceptions.get(group[0])
             if exc is not None and exc.compensated_by is None:
+                if d is not None and exc.expires is not None and d > exc.expires:
+                    continue
                 found.add(exc.id)
     return tuple(sorted(found))
 
@@ -182,6 +189,8 @@ def compare(
     lost_by_key: dict[tuple[str, str], list[tuple[date, tuple[tuple[str, ...], ...]]]] = {}
     seen_breakings: dict[tuple[str, str], set[tuple[tuple[str, ...], ...]]] = {}
     fixed_list: list[tuple[str, str]] = []
+    fixed_set: set[tuple[str, str]] = set()
+    fixed_relost_map: dict[tuple[str, str], date] = {}
     worse_by_key: dict[tuple[str, str], list[tuple[str, str, date]]] = {}
     worst_recorded: dict[tuple[str, str], int] = {}
     new_evals: dict[str, list[tuple[date, str]]] = {}
@@ -205,11 +214,23 @@ def compare(
                     key = (obj.id, asset_id)
                     if b_obj[key] == "lost" and a_obj.get(key) not in (None, "lost"):
                         fixed_list.append(key)
+                        fixed_set.add(key)
+        elif dt <= end and fixed_set:
+            for key in fixed_set:
+                if key not in fixed_relost_map and a_obj.get(key) == "lost":
+                    fixed_relost_map[key] = dt
+
+        before_has_valid_uncomp = any(
+            exc.compensated_by is None and (exc.expires is None or dt <= exc.expires)
+            for exc in b_state.open
+        )
 
         for obj in after.objectives.values():
             for asset_id in obj.assets:
                 key = (obj.id, asset_id)
-                if a_obj[key] == "lost" and b_obj.get(key) != "lost":
+                if a_obj[key] != "lost":
+                    continue
+                if b_obj.get(key) != "lost":
                     b_res = blame(
                         after,
                         obj.id,
@@ -223,6 +244,31 @@ def compare(
                     if b_res.breaking not in seen_set:
                         seen_set.add(b_res.breaking)
                         lost_by_key.setdefault(key, []).append((dt, b_res.breaking))
+                elif before_has_valid_uncomp:
+                    b_before = blame(
+                        before,
+                        obj.id,
+                        asset_id,
+                        dt,
+                        as_of=as_of,
+                        assume_lapse=assume_lapse,
+                        state=b_state,
+                    )
+                    if given_up_by(before, b_before, dt):
+                        b_res = blame(
+                            after,
+                            obj.id,
+                            asset_id,
+                            dt,
+                            as_of=as_of,
+                            assume_lapse=assume_lapse,
+                            state=a_state,
+                        )
+                        if not given_up_by(after, b_res, dt):
+                            seen_set = seen_breakings.setdefault(key, set())
+                            if b_res.breaking not in seen_set:
+                                seen_set.add(b_res.breaking)
+                                lost_by_key.setdefault(key, []).append((dt, b_res.breaking))
 
         for (exc_id, asset_id), a_v in a_exc.items():
             if exc_id not in common_exc_set:
@@ -295,15 +341,56 @@ def compare(
         ):
             redefined_list.append(ctrl_id)
 
+    deleted_list = tuple(
+        exc.id
+        for exc in before.exceptions.values()
+        if is_open(exc, as_of, as_of, assume_lapse) and exc.id not in after.exceptions
+    )
+    assets_with_obj = {a for obj in before.objectives.values() for a in obj.assets}
+    removed_assets_list = tuple(
+        aid for aid in before.assets if aid in assets_with_obj and aid not in after.assets
+    )
+    narrowed_list: list[tuple[str, str, str]] = []
+    for exc in before.exceptions.values():
+        if not is_open(exc, as_of, as_of, assume_lapse):
+            continue
+        after_exc = after.exceptions.get(exc.id)
+        if after_exc is None or not is_open(after_exc, as_of, as_of, assume_lapse):
+            continue
+        after_covered = {
+            (c, a)
+            for c in after_exc.waives
+            for a in after_exc.scope
+            if a in after.controls[c].applies_to
+        }
+        for c in exc.waives:
+            applies = before.controls[c].applies_to
+            for a in exc.scope:
+                if a in applies and (c, a) not in after_covered:
+                    narrowed_list.append((exc.id, c, a))
+
+    fixed_lost_again = tuple(
+        (oid, aid, fixed_relost_map[(oid, aid)])
+        for oid, aid in fixed_list
+        if (oid, aid) in fixed_relost_map
+    )
+
     has_unaccepted_loss = any(
-        not given_up_by(after, breaking) for _, _, _, breaking in lost_list
+        not given_up_by(after, breaking, dt) for _, _, dt, breaking in lost_list
     )
     has_bad_worse = any(
         av in ("void", "circular") and bv not in ("void", "circular")
         for _, _, bv, av, _ in worse_list
     )
     has_bad_new = any(v in ("void", "circular") for _, v, _ in new_list)
-    bad = has_unaccepted_loss or has_bad_worse or has_bad_new or bool(dropped_list)
+    bad = (
+        has_unaccepted_loss
+        or has_bad_worse
+        or has_bad_new
+        or bool(dropped_list)
+        or bool(deleted_list)
+        or bool(removed_assets_list)
+    )
 
     return Comparison(
         lost=tuple(lost_list),
@@ -313,4 +400,8 @@ def compare(
         dropped=tuple(dropped_list),
         redefined=tuple(redefined_list),
         bad=bad,
+        deleted=deleted_list,
+        removed_assets=removed_assets_list,
+        narrowed=tuple(narrowed_list),
+        fixed_lost_again=fixed_lost_again,
     )

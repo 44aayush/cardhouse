@@ -95,3 +95,61 @@ def test_parse_map_arg_validation():
         parse_map_arg("noequals")
     with pytest.raises(CsvImportError):
         parse_map_arg("bogus=Col")
+
+
+def test_csv_aliases_ambiguity_cell_count_bad_chars_and_mapping_tracking():
+    # New aliases: Compensating measures, Mitigating control, Valid until, Valid to, Expires on, End date
+    csv_aliases = (
+        "id,waives,scope,approved,Compensating measures,Valid until\n"
+        "EX-1,C-MFA,payroll-db,2026-01-01,C-VPN,2026-12-31\n"
+    )
+    used_map: dict[str, str] = {}
+    ignored: list[str] = []
+    out1 = parse_csv_text(csv_aliases, mapping_out=used_map, ignored_out=ignored)
+    assert "C-VPN" in out1 and "2026-12-31" in out1
+    assert used_map["compensated_by"] == "Compensating measures"
+    assert used_map["expires"] == "Valid until"
+    assert ignored == []
+
+    for comp_hdr in ("Compensating measures", "Mitigating control"):
+        for exp_hdr in ("Valid until", "Valid to", "Expires on", "End date"):
+            txt = f"id,waives,scope,approved,{comp_hdr},{exp_hdr},Notes\nEX-1,C-MFA,payroll-db,2026-01-01,C-VPN,2026-12-31,ok\n"
+            ig: list[str] = []
+            parse_csv_text(txt, ignored_out=ig)
+            assert ig == ["Notes"]
+
+    # Two columns matching one field -> error asking for --map
+    ambiguous = (
+        "id,waives,scope,approved,Compensating control,Mitigating control\n"
+        "EX-1,C-MFA,payroll-db,2026-01-01,C-VPN,C-LOG\n"
+    )
+    with pytest.raises(CsvImportError) as info_amb:
+        parse_csv_text(ambiguous)
+    assert "--map compensated_by=Column" in str(info_amb.value)
+
+    # Row with different number of cells than header -> error with row number
+    short_row = (
+        "id,waives,scope,approved,owner\n"
+        "EX-1,C-MFA,payroll-db,2026-01-01\n"
+    )
+    with pytest.raises(CsvImportError) as info_short:
+        parse_csv_text(short_row)
+    assert "row 2" in str(info_short.value)
+
+    long_row = (
+        "id,waives,scope,approved\n"
+        "EX-1,C-MFA,payroll-db,2026-01-01,extra\n"
+    )
+    with pytest.raises(CsvImportError) as info_long:
+        parse_csv_text(long_row)
+    assert "row 2" in str(info_long.value)
+
+    # Control / format chars in id, waives, scope rejected
+    for bad in ("EX\u200b1", "EX\x1b1", "EX\ue0001", "EX\u20281"):
+        bad_csv = f"id,waives,scope,approved\n{bad},C-MFA,payroll-db,2026-01-01\n"
+        with pytest.raises(CsvImportError):
+            parse_csv_text(bad_csv)
+
+    # csv.Error (NUL byte) raises CsvImportError cleanly
+    with pytest.raises(CsvImportError):
+        parse_csv_text("id,waives,scope,approved\nEX-1,C-MFA,payroll-db\x00,2026-01-01\n")

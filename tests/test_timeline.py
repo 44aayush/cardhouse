@@ -637,3 +637,179 @@ def test_compare_bug_killers():
     cmp_lapse = compare(b_lapse, a_lapse, as_of, 30, assume_lapse=True)
     assert cmp_lapse.lost == (("O1", "a1", date(2026, 3, 10), (("EX1",),)),)
     assert cmp_lapse.bad
+
+
+def test_given_up_by_date_expired_acceptance_and_compare_regressions():
+    as_of = date(2026, 3, 1)
+
+    # Item 5: given_up_by ignores uncompensated exceptions whose approval expired (d > expires).
+    r_exp = _reg(
+        controls=[{"id": "C1"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {
+                "id": "EX-LAPSED-ACC",
+                "waives": "C1",
+                "scope": ["a1"],
+                "approved": "2026-01-01",
+                "expires": "2026-02-01",
+            }
+        ],
+    )
+    assert given_up_by(r_exp, (("EX-LAPSED-ACC",),), date(2026, 2, 1)) == ("EX-LAPSED-ACC",)
+    assert given_up_by(r_exp, (("EX-LAPSED-ACC",),), date(2026, 2, 2)) == ()
+    cmp_exp_acc = compare(_reg(controls=[{"id": "C1"}], objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}]), r_exp, as_of, 30)
+    assert cmp_exp_acc.bad
+
+    # Item 8: restored objective at as_of that is lost again within horizon records fixed_lost_again.
+    before_relost = _reg(
+        controls=[{"id": "C1", "status": "failed"}, {"id": "C2", "until": "2026-03-15"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+    )
+    after_relost = _reg(
+        controls=[{"id": "C1", "status": "in_force"}, {"id": "C2", "until": "2026-03-15"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {
+                "id": "EX-TEMP",
+                "waives": "C1",
+                "scope": ["a1"],
+                "compensated_by": "C2",
+                "approved": "2026-03-05",
+            }
+        ],
+    )
+    cmp_relost = compare(before_relost, after_relost, as_of, 30)
+    assert cmp_relost.fixed == (("O1", "a1"),)
+    assert cmp_relost.fixed_lost_again == (("O1", "a1", date(2026, 3, 15)),)
+
+    # Item 9: lost now without acceptance, but only given up knowingly before on same date -> newly lost & bad.
+    before_ch009 = _reg(
+        controls=[{"id": "C1"}, {"id": "C2", "status": "failed"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {"id": "EX-ACC", "waives": "C1", "scope": ["a1"], "approved": "2026-01-01", "expires": "2026-06-01"}
+        ],
+    )
+    after_unacc = _reg(
+        controls=[{"id": "C1"}, {"id": "C2", "status": "failed"}],
+        objectives=[{"id": "O1", "applies_to": ["a1"], "requires": "C1"}],
+        exceptions=[
+            {
+                "id": "EX-VOID",
+                "waives": "C1",
+                "scope": ["a1"],
+                "compensated_by": "C2",
+                "approved": "2026-01-01",
+                "expires": "2026-06-01",
+            }
+        ],
+    )
+    cmp_9 = compare(before_ch009, after_unacc, as_of, 30)
+    assert cmp_9.lost == (("O1", "a1", as_of, (("EX-VOID",),)),)
+    assert cmp_9.bad
+
+    # Item 10: deleted (bad), removed_assets (bad), narrowed (not bad).
+    before_10 = parse(
+        [
+            (
+                "b10.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a2"], "requires": "C1"}],
+                    "exceptions": [
+                        {"id": "EX-DEL", "waives": "C1", "scope": ["a1"], "compensated_by": "C2", "approved": "2026-01-01"},
+                        {"id": "EX-NAR", "waives": ["C1", "C2"], "scope": ["a1", "a3"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    after_del = parse(
+        [
+            (
+                "a10.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a2"], "requires": "C1"}],
+                    "exceptions": [
+                        {"id": "EX-NAR", "waives": ["C1", "C2"], "scope": ["a1", "a3"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    cmp_del = compare(before_10, after_del, as_of, 30)
+    assert cmp_del.deleted == ("EX-DEL",)
+    assert cmp_del.bad
+
+    after_rem_asset = parse(
+        [
+            (
+                "ra10.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a3"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}],
+                    "objectives": [],
+                    "exceptions": [
+                        {"id": "EX-DEL", "waives": "C1", "scope": ["a1"], "compensated_by": "C2", "approved": "2026-01-01"},
+                        {"id": "EX-NAR", "waives": ["C1", "C2"], "scope": ["a1", "a3"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    cmp_rem = compare(before_10, after_rem_asset, as_of, 30)
+    assert cmp_rem.removed_assets == ("a2",)
+    assert cmp_rem.bad
+
+    after_narrowed = parse(
+        [
+            (
+                "n10.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}],
+                    "controls": [{"id": "C1"}, {"id": "C2"}],
+                    "objectives": [{"id": "O1", "applies_to": ["a2"], "requires": "C1"}],
+                    "exceptions": [
+                        {"id": "EX-DEL", "waives": "C1", "scope": ["a1"], "compensated_by": "C2", "approved": "2026-01-01"},
+                        {"id": "EX-NAR", "waives": ["C1"], "scope": ["a1"], "approved": "2026-01-01"},
+                    ],
+                },
+            )
+        ]
+    )
+    cmp_nar = compare(before_10, after_narrowed, as_of, 30)
+    assert cmp_nar.deleted == ()
+    assert cmp_nar.removed_assets == ()
+    assert cmp_nar.narrowed == (("EX-NAR", "C1", "a3"), ("EX-NAR", "C2", "a1"), ("EX-NAR", "C2", "a3"))
+    assert not cmp_nar.bad
+
+    # Mutation killer: fast per-asset overall verdict in compare() must pick worst asset, not best.
+    before_worst = parse(
+        [
+            (
+                "bw.yaml",
+                {
+                    "version": 1,
+                    "assets": [{"id": "a1"}, {"id": "a2"}],
+                    "controls": [
+                        {"id": "C1", "applies_to": ["a1", "a2"]},
+                        {"id": "C2", "applies_to": ["a1"]},
+                    ],
+                    "objectives": [],
+                    "exceptions": [],
+                },
+            )
+        ]
+    )
+    ex_mixed = Exc("EX-MIX", "", ("C1",), ("a1", "a2"), Ref("C2"), "", "", as_of)
+    cmp_mixed = compare(before_worst, before_worst.with_exceptions([ex_mixed]), as_of, 30)
+    assert cmp_mixed.new == (("EX-MIX", "void", as_of),)
+    assert cmp_mixed.bad
