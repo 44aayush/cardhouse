@@ -567,7 +567,7 @@ def test_load_empty_and_no_objectives(tmp_path: Path):
     (sym_parent / "link_dir").symlink_to(sym_target, target_is_directory=True)
     with pytest.raises(RegisterError) as info_sym:
         load([sym_parent])
-    assert f"no register files (*.yaml, *.yml, *.json) in {sym_parent}" in str(info_sym.value)
+    assert "links to directories are not followed" in str(info_sym.value)
 
     # Register without objectives is allowed
     reg = parse(

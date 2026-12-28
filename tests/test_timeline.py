@@ -69,7 +69,7 @@ def test_event_dates_boundaries_and_assume_lapse():
     assert date(2026, 3, 10) in ev  # C1 retires
 
     ev_lapse = event_dates(r, as_of, date(2026, 3, 10), as_of, assume_lapse=True)
-    assert date(2026, 3, 7) not in ev_lapse
+    assert ev_lapse[date(2026, 3, 7)] == ("approval of EX-FUT runs out",)
 
 
 def test_timeline_verdict_progression():
@@ -298,7 +298,7 @@ def test_event_dates_no_expires_when_closed_given_and_max_dates():
         ],
     )
     ev = event_dates(r, as_of, date(2026, 3, 31), as_of)
-    assert date(2026, 3, 11) not in ev
+    assert ev[date(2026, 3, 11)] == ("approval of EX1 runs out",)
     assert ev[date(2026, 3, 20)] == ("EX1 closed",)
 
     # No OverflowError near date.max

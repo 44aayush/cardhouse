@@ -33,8 +33,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: What does this change break?
         run: |
+          code=2
           if [ -d old/register ]; then
-            uvx --from "$CARDHOUSE" cardhouse diff old/register new/register --format markdown >> "$GITHUB_STEP_SUMMARY"
-          else
-            uvx --from "$CARDHOUSE" cardhouse check new/register --format markdown >> "$GITHUB_STEP_SUMMARY"
+            code=0
+            uvx --from "$CARDHOUSE" cardhouse diff old/register new/register --format markdown >> "$GITHUB_STEP_SUMMARY" || code=$?
           fi
+          # No old version, or it could not be read: check the new one by itself.
+          if [ "$code" = 2 ]; then
+            code=0
+            uvx --from "$CARDHOUSE" cardhouse check new/register --format markdown >> "$GITHUB_STEP_SUMMARY" || code=$?
+          fi
+          exit "$code"

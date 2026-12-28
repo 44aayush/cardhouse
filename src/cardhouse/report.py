@@ -33,7 +33,7 @@ OBJ_VERDICT_WORDS: dict[str, str] = {
 _ANSI_RE = re.compile(
     r"(?:\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|\x9b[0-9;?]*[ -/]*[@-~])"
 )
-_MD_ESCAPE_RE = re.compile(r"([\\\[\]()!<>|@#*_`~])")
+_MD_ESCAPE_RE = re.compile(r"([\\\[\]()!<>|*_`~])")
 
 
 def _sanitize_text(value: str) -> str:
@@ -44,17 +44,26 @@ def _sanitize_text(value: str) -> str:
     cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     cleaned = cleaned.replace("\u2028", " ").replace("\u2029", " ")
     cleaned = cleaned.replace("\x0b", " ").replace("\x0c", " ").replace("\x85", " ")
-    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    # GitHub's log runner obeys "##[command]" anywhere in a line.
+    return cleaned.replace("##[", "# #[")
 
 
 def _escape_markdown(value: str) -> str:
     """Sanitize and escape Markdown syntax characters and autolink triggers."""
-    escaped = _MD_ESCAPE_RE.sub(r"\\\1", _sanitize_text(value))
+    escaped = _MD_ESCAPE_RE.sub(r"\\\1", _sanitize_text(value).replace("&", "&amp;"))
     escaped = escaped.replace("://", r"\://")
     escaped = re.sub(r"(?i)\b(mailto|xmpp):", r"\1\\:", escaped)
     escaped = re.sub(r"(?i)(www)\.", r"\1\\.", escaped)
-    escaped = re.sub(r"(\\@[^\s/\\]+)", lambda m: m.group(1).replace(".", r"\."), escaped)
+    # GitHub drops backslashes before it looks for mentions, issue links and maths; a tag stays.
+    escaped = re.sub(r"([@#$])", r"<span>\1</span>", escaped)
+    escaped = re.sub(r"(?i)\b(GH)-(?=\d)", r"\1<span>-</span>", escaped)
     return escaped.replace("::", r"\:\:")
+
+
+def _dump_json(payload: dict[str, Any]) -> str:
+    text = json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=True) + "\n"
+    return text.replace("##[", "##\\u005b")
 
 
 def _escape_html(value: str) -> str:
@@ -331,6 +340,13 @@ def _coming_up_items(
         if given_up:
             who = ", ".join(_exc_label(register, eid, clean) for eid in given_up)
             txt = f"{dt.isoformat()}: {obj_str} on {asset_str} will be given up knowingly by {who} ({events_str})."
+        elif f.detail.get("acceptance_ended"):
+            who = ", ".join(clean(eid) for eid in _involved_exceptions(f.detail["breaking"]))
+            still = f"; {who} still open" if who else ""
+            txt = (
+                f"{dt.isoformat()}: {obj_str} on {asset_str} is lost with nobody accepting it "
+                f"any more ({events_str}{still})."
+            )
         else:
             breaking = f.detail.get("breaking", ())
             involved = _involved_exceptions(breaking)
@@ -469,7 +485,8 @@ def _chained_line(path: dict[str, Any], register: Register, clean: Callable[[str
     steps = path["steps"]
     first = steps[0]
     parts = [
-        f"{_exc_label(register, first['from_exception'], clean)} relies on "
+        f"{_exc_label(register, first['from_exception'], clean)} on "
+        f"{_asset_label(register, path['root_asset'], clean)} relies on "
         f"{_ctrl_label(register, first['control'], clean)}"
     ]
     for idx, step in enumerate(steps):
@@ -478,16 +495,18 @@ def _chained_line(path: dict[str, Any], register: Register, clean: Callable[[str
             next_ctrl = _ctrl_label(register, steps[idx + 1]["control"], clean)
             parts.append(f"which {target_exc} sets aside, relying on {next_ctrl}")
         else:
-            end_exc = register.exceptions[path["end_exception"]]
-            assert end_exc.compensated_by is not None
-            end_expr = _render_expr_plain(end_exc.compensated_by, register, clean)
-            parts.append(f"which {target_exc} sets aside, relying on {end_expr} (in place)")
+            standing = " and ".join(
+                _ctrl_label(register, ctrl_id, clean)
+                + ("" if a == path["root_asset"] else f" on {_asset_label(register, a, clean)}")
+                for ctrl_id, a in path["end_controls"]
+            )
+            parts.append(f"which {target_exc} sets aside, relying on {standing} (in place)")
     other_ways = path.get("other_ways")
     if isinstance(other_ways, int) and other_ways > 0:
-        way_word = "way" if other_ways == 1 else "ways"
-        return ", ".join(parts) + f" (and {other_ways} other {way_word})."
+        chain_word = "chain" if other_ways == 1 else "chains"
+        return ", ".join(parts) + f". It also touches {other_ways} more {chain_word} of exceptions."
     if other_ways == "many":
-        return ", ".join(parts) + " (among other ways)."
+        return ", ".join(parts) + ". It also touches many more chains of exceptions."
     return ", ".join(parts) + "."
 
 
@@ -1380,7 +1399,7 @@ def render_json(analysis: Analysis, register: Register) -> str:
         "timeline": timeline_out,
         "findings": findings_out,
     }
-    return json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=True) + "\n"
+    return _dump_json(payload)
 
 
 def render_comparison(
@@ -1442,6 +1461,10 @@ def render_comparison(
                 }
                 for exc_id in comparison.deleted
             ],
+            "postponed": [
+                {"exception": exc_id, "approved": start.isoformat()}
+                for exc_id, start in comparison.postponed
+            ],
             "removed_assets": [
                 {
                     "asset": asset_id,
@@ -1482,7 +1505,7 @@ def render_comparison(
             ],
             "redefined": list(comparison.redefined),
         }
-        return json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=True) + "\n"
+        return _dump_json(payload)
 
     if fmt not in ("text", "markdown"):
         raise ValueError(f"unsupported comparison format {fmt!r}")
@@ -1500,7 +1523,12 @@ def render_comparison(
         out.extend(["# Comparison", "", headline, ""])
     else:
         out.append(_wrap_line(headline, indent="", subsequent_indent=""))
-    out.append(f"As of {as_of.isoformat()} (looking ahead {horizon_days} days).")
+    out.append(
+        _wrap_line(
+            f"As of {as_of.isoformat()} (looking ahead {horizon_days} days, and to the end of every new exception).",
+            subsequent_indent="",
+        )
+    )
 
     def _emit(line: str, indent: str = "- ", sub: str = "  ") -> None:
         if is_md:
@@ -1589,6 +1617,15 @@ def render_comparison(
             _emit(
                 f"{_exc_label(before, exc_id, clean)} (owner: {owner}) was open on "
                 f"{as_of.isoformat()} and is missing (deleted, not closed)."
+            )
+
+    if comparison.postponed:
+        out.append("")
+        out.append("## Open exceptions moved into the future" if is_md else "Open exceptions moved into the future")
+        for exc_id, start in comparison.postponed:
+            _emit(
+                f"{_exc_label(before, exc_id, clean)} was open on {as_of.isoformat()}, was never closed, "
+                f"and its approval now starts on {start.isoformat()}."
             )
 
     if comparison.removed_assets:

@@ -42,6 +42,7 @@ class Comparison:
     removed_assets: tuple[str, ...] = ()
     narrowed: tuple[tuple[str, str, str], ...] = ()
     fixed_lost_again: tuple[tuple[str, str, date], ...] = ()
+    postponed: tuple[tuple[str, date], ...] = ()
 
 
 def _clamp_end(as_of: date, horizon_days: int) -> date:
@@ -76,10 +77,12 @@ def event_dates(
         _add(exc.approved, f"{exc.id} approved")
         if exc.closed is not None:
             _add(exc.closed, f"{exc.id} closed")
-        elif exc.expires is not None and not assume_lapse:
-            if exc.expires >= as_of and exc.expires < date.max:
-                day_after = exc.expires + timedelta(days=1)
+        if exc.expires is not None and as_of <= exc.expires < date.max:
+            day_after = exc.expires + timedelta(days=1)
+            if exc.closed is None and not assume_lapse:
                 _add(day_after, f"{exc.id} expires")
+            elif exc.closed is None or day_after < exc.closed:
+                _add(day_after, f"approval of {exc.id} runs out")
 
     return {dt: tuple(by_date[dt]) for dt in sorted(by_date)}
 
@@ -170,6 +173,12 @@ def compare(
 ) -> Comparison:
     """Compare before and after registers across as_of, horizon events, and post-horizon approvals."""
     end = _clamp_end(as_of, horizon_days)
+    # A new exception is judged over its whole life, not only up to the horizon.
+    for exc in after.exceptions.values():
+        if exc.id not in before.exceptions:
+            for last in (exc.expires, exc.closed):
+                if last is not None and last < date.max:
+                    end = max(end, last + timedelta(days=1))
     ev_before = event_dates(before, as_of, end, as_of, assume_lapse)
     ev_after = event_dates(after, as_of, end, as_of, assume_lapse)
     extra_approved = {
@@ -187,7 +196,8 @@ def compare(
     new_exc_set = set(new_excs)
 
     lost_by_key: dict[tuple[str, str], list[tuple[date, tuple[tuple[str, ...], ...]]]] = {}
-    seen_breakings: dict[tuple[str, str], set[tuple[tuple[str, ...], ...]]] = {}
+    # Remembered together with whether somebody had signed for the loss at the time.
+    seen_breakings: dict[tuple[str, str], set[tuple[tuple[tuple[str, ...], ...], bool]]] = {}
     fixed_list: list[tuple[str, str]] = []
     fixed_set: set[tuple[str, str]] = set()
     fixed_relost_map: dict[tuple[str, str], date] = {}
@@ -241,8 +251,9 @@ def compare(
                         state=a_state,
                     )
                     seen_set = seen_breakings.setdefault(key, set())
-                    if b_res.breaking not in seen_set:
-                        seen_set.add(b_res.breaking)
+                    seen_key = (b_res.breaking, bool(given_up_by(after, b_res, dt)))
+                    if seen_key not in seen_set:
+                        seen_set.add(seen_key)
                         lost_by_key.setdefault(key, []).append((dt, b_res.breaking))
                 elif before_has_valid_uncomp:
                     b_before = blame(
@@ -266,8 +277,8 @@ def compare(
                         )
                         if not given_up_by(after, b_res, dt):
                             seen_set = seen_breakings.setdefault(key, set())
-                            if b_res.breaking not in seen_set:
-                                seen_set.add(b_res.breaking)
+                            if (b_res.breaking, False) not in seen_set:
+                                seen_set.add((b_res.breaking, False))
                                 lost_by_key.setdefault(key, []).append((dt, b_res.breaking))
 
         for (exc_id, asset_id), a_v in a_exc.items():
@@ -346,6 +357,14 @@ def compare(
         for exc in before.exceptions.values()
         if is_open(exc, as_of, as_of, assume_lapse) and exc.id not in after.exceptions
     )
+    # Moving the approval date into the future hides an open gap just as deleting does.
+    postponed_list = tuple(
+        (exc.id, after.exceptions[exc.id].approved)
+        for exc in before.exceptions.values()
+        if is_open(exc, as_of, as_of, assume_lapse)
+        and exc.id in after.exceptions
+        and after.exceptions[exc.id].approved > as_of
+    )
     assets_with_obj = {a for obj in before.objectives.values() for a in obj.assets}
     removed_assets_list = tuple(
         aid for aid in before.assets if aid in assets_with_obj and aid not in after.assets
@@ -390,6 +409,7 @@ def compare(
         or bool(dropped_list)
         or bool(deleted_list)
         or bool(removed_assets_list)
+        or bool(postponed_list)
     )
 
     return Comparison(
@@ -404,4 +424,5 @@ def compare(
         removed_assets=removed_assets_list,
         narrowed=tuple(narrowed_list),
         fixed_lost_again=fixed_lost_again,
+        postponed=postponed_list,
     )

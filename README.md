@@ -95,7 +95,7 @@ uv run cardhouse explain EX-101 register.yaml                 # one exception, c
 uv run cardhouse import-csv exceptions.csv -o exceptions.yaml # start from a spreadsheet
 ```
 
-`check`, `propose` and `diff` write text, Markdown or JSON; `check` also writes HTML. They exit with 0 when all is well, 1 when something is broken and 2 when the input is wrong, so they fit in a pipeline. [examples/github-workflow.yml](examples/github-workflow.yml) checks every pull request that changes a register kept in git, and shows the result on its summary page.
+`check`, `propose` and `diff` write text, Markdown or JSON; `check` also writes HTML. They exit with 0 when nothing is broken, 1 when something is and 2 when the input is wrong, so they fit in a pipeline. `check` prints future losses and other warnings but does not fail on them unless you add `--fail-on warning`. [examples/github-workflow.yml](examples/github-workflow.yml) checks every pull request that changes a register kept in git, and shows the result on its summary page.
 
 If your exceptions are in a spreadsheet, `import-csv` converts them. You still have to write down the controls and what each protection needs. That is the real work, and an hour spent on your ten most important systems is a good start.
 

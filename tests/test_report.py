@@ -205,7 +205,7 @@ def test_untrusted_string_injection_sanitized_in_all_formats():
     assert "https://evil.test" not in md
     assert r"\[click\]\(https\://evil.test\)" in md
     assert "![img](x)" not in md
-    assert r"\@boss" in md
+    assert "<span>@</span>boss" in md
     assert not any(line.startswith("# Heading") for line in md.splitlines())
 
     # HTML: escaped and no raw <script>
@@ -639,9 +639,9 @@ def test_markdown_autolinks_workflow_lines_and_comparison_report_regressions():
     assert "www.bad.example" not in md_sec
     assert "sec@evil.test" not in md_sec
     assert "admin@bad.example" not in md_sec
-    assert r"\@secadmin" in md_sec
+    assert "<span>@</span>secadmin" in md_sec
     assert r"www\.evil.test" in md_sec
-    assert r"sec\@evil\.test" in md_sec
+    assert "sec<span>@</span>evil.test" in md_sec
 
     for output in (txt_sec, md_sec, exp_sec):
         for line in output.splitlines():

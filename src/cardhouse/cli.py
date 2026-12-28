@@ -137,8 +137,16 @@ def _check_output_not_input(output_path: str | None, input_paths: list[str | Pat
 
 def _write_output(content: str, output_path: str | None) -> None:
     if output_path is None:
-        sys.stdout.write(content)
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(content)
+            sys.stdout.flush()
+        except OSError:
+            # Otherwise Python tries again while exiting and replaces our exit code.
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            except (OSError, ValueError, AttributeError):
+                pass
+            raise
         return
     Path(output_path).write_text(content, encoding="utf-8")
 

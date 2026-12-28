@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from cardhouse.engine import (
+    is_open,
     Blame,
     ExcVerdict,
     Load,
@@ -24,8 +25,12 @@ from cardhouse.engine import (
     objective_verdicts,
     support,
 )
-from cardhouse.model import Exc, Register, refs, render
-from cardhouse.timeline import Change, given_up_by, timeline
+from cardhouse.model import Exc, Register, holds, refs, render
+from cardhouse.timeline import Change, _clamp_end, event_dates, given_up_by, timeline
+
+
+def _approval_ended(exc: Exc, d: date) -> bool:
+    return exc.expires is not None and d > exc.expires
 
 LEVEL_ORDER: dict[str, int] = {"error": 0, "warning": 1, "note": 2}
 SEVERITY_ORDER: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -614,6 +619,68 @@ def analyse(
                     },
                 )
             )
+
+    # CH007 again: a loss that somebody signed for outlives the signature.
+    signed: dict[tuple[str, str], tuple[date, tuple[str, ...]]] = {}
+    for f in findings:
+        if f.code == "CH009":
+            obj_id, asset_id = f.subject.split("@")
+            signed[(obj_id, asset_id)] = (as_of, ())
+        elif f.code == "CH007" and f.detail["given_up_by"]:
+            signed[(f.detail["objective"], f.detail["asset"])] = (f.detail["date"], f.detail["given_up_by"])
+    future_events = event_dates(
+        register, as_of, _clamp_end(as_of, horizon_days), as_of, assume_lapse
+    )
+    start_dates = {c.start for c in register.controls.values() if c.start is not None}
+    for (obj_id, asset_id), (since, signers) in signed.items():
+        obj = register.objectives[obj_id]
+        for dt, events in future_events.items():
+            if dt <= since:
+                continue
+            if dt not in start_dates and any(
+                is_open(register.exceptions[s], dt, as_of, assume_lapse)
+                and not _approval_ended(register.exceptions[s], dt)
+                for s in signers
+            ):
+                continue
+            fstate = future_states.get(dt)
+            if fstate is None:
+                fstate = State(register, dt, as_of, assume_lapse)
+                future_states[dt] = fstate
+            if holds(obj.requires, asset_id, fstate.effective):
+                continue
+            fb = blame(
+                register, obj_id, asset_id, dt, as_of=as_of, assume_lapse=assume_lapse, state=fstate
+            )
+            signers = given_up_by(register, fb, dt)
+            if signers:
+                continue
+            findings.append(
+                Finding(
+                    code="CH007",
+                    level="warning",
+                    subject=f"{obj_id}@{asset_id}",
+                    message=(
+                        f"{_obj_label(register, obj_id)} on {_asset_label(register, asset_id)} is lost "
+                        f"from {dt.isoformat()} with nobody accepting it any more ({'; '.join(events)})."
+                    ),
+                    detail={
+                        "objective": obj_id,
+                        "asset": asset_id,
+                        "severity": obj.severity,
+                        "date": dt,
+                        "events": events,
+                        "breaking": fb.breaking,
+                        "repair": fb.repair,
+                        "baseline_lost": fb.baseline_lost,
+                        "joint": fb.joint,
+                        "truncated": fb.truncated,
+                        "given_up_by": (),
+                        "acceptance_ended": True,
+                    },
+                )
+            )
+            break
 
     # CH008 (note): open exception without expiry
     for exc in state.open:

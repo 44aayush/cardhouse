@@ -6,7 +6,7 @@ Searched on 2026-12-28: the web, GitHub repositories and pull requests, patents 
 
 | Work | What it does | What it does not do |
 | --- | --- | --- |
-| Exception registers: [exceptionledger](https://github.com/sp-kernel-stack/exceptionledger), [security-exception-register](https://github.com/yashringe/security-exception-register), [grc-exception-manager](https://github.com/PrathyushU/grc-exception-manager) | Lifecycle, expiry, approval by a second person, risk score, tamper-evident log | Each exception is judged by itself. A compensating control is a text field or a score |
+| Exception registers: [exceptionledger](https://github.com/sp-kernel-stack/exceptionledger), [security-exception-register](https://github.com/yashringe/security-exception-register), [grc-exception-manager](https://github.com/PrathyushU/grc-exception-manager) | Lifecycle, expiry, approval by a second person, risk score, tamper-evident log | Each exception is judged by itself. Compensating controls are absent, or a description that lowers a score |
 | [TerraWaive](https://github.com/ydah/terrawaive) | Finds and audits ignore comments of Terraform scanners | No compensating controls, no interaction |
 | [Kyverno, PR 17690](https://github.com/kyverno/kyverno/pull/17690) (merged September 2026) | An exception applies only if the resource passes the compensating checks written in it | Checks one exception against one resource. The checks cannot refer to other exceptions |
 | [Phoenix Security](https://phoenix.security/phoenix-security-compensating-controls-generally-available/) | Commercial. Lowers the risk score of a finding where a compensating control is present | We found no mention of exceptions that undermine each other |
