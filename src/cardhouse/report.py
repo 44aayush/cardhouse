@@ -1,0 +1,1538 @@
+"""Human- and machine-readable reports for cardhouse."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import date
+import html
+import json
+import re
+import textwrap
+from typing import Any
+
+from cardhouse.engine import VERDICT_ORDER, Blame, ExcVerdict, Load, ObjVerdict, Pair, Reason, State
+from cardhouse.findings import Analysis, Finding, format_reason
+from cardhouse.model import AtLeast, Exc, Expr, Ref, Register, holds, refs, render
+from cardhouse.timeline import Change, Comparison, given_up_by
+
+VERDICT_WORDS: dict[str, str] = {
+    "solid": "stands",
+    "chained": "rests on another exception",
+    "circular": "circular",
+    "void": "safeguard missing",
+    "accepted": "risk accepted openly",
+}
+
+OBJ_VERDICT_WORDS: dict[str, str] = {
+    "held": "holds",
+    "leaning": "leans on exceptions",
+    "lost": "lost",
+}
+
+_ANSI_RE = re.compile(
+    r"(?:\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|\x9b[0-9;?]*[ -/]*[@-~])"
+)
+_MD_ESCAPE_RE = re.compile(r"([\\\[\]()!<>|@#*_`~])")
+
+
+def _sanitize_text(value: str) -> str:
+    """Strip ANSI escapes and Unicode Cc/Cf control chars; convert newlines to spaces."""
+    import unicodedata
+
+    cleaned = _ANSI_RE.sub("", value)
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace("\u2028", " ").replace("\u2029", " ")
+    cleaned = cleaned.replace("\x0b", " ").replace("\x0c", " ").replace("\x85", " ")
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
+def _escape_markdown(value: str) -> str:
+    """Sanitize and escape Markdown syntax characters."""
+    return _MD_ESCAPE_RE.sub(r"\\\1", _sanitize_text(value))
+
+
+def _escape_html(value: str) -> str:
+    """Sanitize and HTML-escape untrusted register strings."""
+    return html.escape(_sanitize_text(value), quote=True)
+
+
+def _wrap_line(
+    text: str,
+    *,
+    indent: str = "",
+    subsequent_indent: str = "  ",
+    width: int = 100,
+) -> str:
+    """Wrap text at spaces only, never splitting words or hyphens."""
+    return textwrap.fill(
+        text,
+        width=width,
+        initial_indent=indent,
+        subsequent_indent=subsequent_indent,
+        break_long_words=False,
+        break_on_hyphens=False,
+        expand_tabs=False,
+        replace_whitespace=False,
+    )
+
+
+def _fmt_label(
+    title: str,
+    item_id: str,
+    clean: Callable[[str], str],
+    *,
+    id_first: bool = False,
+) -> str:
+    c_id = clean(item_id)
+    c_title = clean(title)
+    if not c_title:
+        return c_id
+    return f"{c_id} ({c_title})" if id_first else f"{c_title} ({c_id})"
+
+
+def _obj_label(register: Register, obj_id: str, clean: Callable[[str], str]) -> str:
+    obj = register.objectives.get(obj_id)
+    return _fmt_label(obj.title if obj else "", obj_id, clean)
+
+
+def _asset_label(register: Register, asset_id: str, clean: Callable[[str], str]) -> str:
+    asset = register.assets.get(asset_id)
+    return _fmt_label(asset.title if asset else "", asset_id, clean)
+
+
+def _ctrl_label(register: Register, ctrl_id: str, clean: Callable[[str], str]) -> str:
+    ctrl = register.controls.get(ctrl_id)
+    return _fmt_label(ctrl.title if ctrl else "", ctrl_id, clean)
+
+
+def _exc_label(
+    register: Register, exc_id: str, clean: Callable[[str], str], *, id_first: bool = True
+) -> str:
+    exc = register.exceptions.get(exc_id)
+    return _fmt_label(exc.title if exc else "", exc_id, clean, id_first=id_first)
+
+
+def _render_expr_plain(expr: Expr, register: Register, clean: Callable[[str], str]) -> str:
+    """Render an expression with control and asset titles beside ids."""
+    if isinstance(expr, Ref):
+        ctrl_str = _ctrl_label(register, expr.control, clean)
+        if expr.asset is not None:
+            return f"{ctrl_str} on {_asset_label(register, expr.asset, clean)}"
+        return ctrl_str
+    assert isinstance(expr, AtLeast)
+    if len(expr.items) == 1:
+        return _render_expr_plain(expr.items[0], register, clean)
+    parts = [_render_expr_plain(item, register, clean) for item in expr.items]
+    if expr.n == len(expr.items):
+        return " and ".join(parts)
+    if expr.n == 1:
+        return " or ".join(parts)
+    return f"at least {expr.n} of ({', '.join(parts)})"
+
+
+def _waived_controls_for_exc(register: Register, exc: Exc, asset_id: str) -> list[str]:
+    direct = [c for c in exc.waives if asset_id in register.controls[c].applies_to]
+    if direct:
+        return direct
+    return list(exc.waives)
+
+
+def _repair_phrase(repair: tuple[tuple[str, ...], ...], clean: Callable[[str], str]) -> str:
+    if not repair:
+        return ""
+    opts: list[str] = []
+    for group in repair:
+        joined = " and ".join(clean(eid) for eid in group)
+        if len(repair) > 1 and len(group) > 1:
+            opts.append(f"({joined})")
+        else:
+            opts.append(joined)
+    return f"To restore it, close {' or '.join(opts)}."
+
+
+def _involved_exceptions(breaking: tuple[tuple[str, ...], ...]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for group in breaking:
+        for eid in group:
+            if eid not in seen:
+                seen.add(eid)
+                ordered.append(eid)
+    return ordered
+
+
+def _headline_lines(analysis: Analysis) -> list[str]:
+    total = len(analysis.objective_verdicts)
+    open_count = len(analysis.exception_verdicts)
+    ch001 = [f for f in analysis.findings if f.code == "CH001"]
+    ch009 = [f for f in analysis.findings if f.code == "CH009"]
+    lost_count = len(ch001)
+
+    prot_word = "protection" if total == 1 else "protections"
+    if open_count == 0:
+        exc_phrase = "no open exceptions"
+    elif open_count == 1:
+        exc_phrase = "1 open exception"
+    else:
+        exc_phrase = f"all {open_count} open exceptions"
+
+    lines: list[str] = []
+    if lost_count == 0:
+        if total == 1:
+            if open_count == 0:
+                lines.append(f"1 protection holds with {exc_phrase}.")
+            else:
+                lines.append(f"1 protection holds with {exc_phrase} taken together.")
+        elif open_count == 0:
+            lines.append(f"All {total} {prot_word} hold with {exc_phrase}.")
+        else:
+            lines.append(f"All {total} {prot_word} hold with {exc_phrase} taken together.")
+    else:
+        gone_verb = "is" if lost_count == 1 else "are"
+        if open_count == 0:
+            lines.append(f"{lost_count} of {total} {prot_word} {gone_verb} gone.")
+        else:
+            lines.append(
+                f"{lost_count} of {total} {prot_word} {gone_verb} gone once {exc_phrase} "
+                f"{'is' if open_count == 1 else 'are'} taken together."
+            )
+
+    if ch009:
+        k = len(ch009)
+        kw = "protection" if k == 1 else "protections"
+        kv = "was" if k == 1 else "were"
+        lines.append(f"{k} {kw} {kv} given up knowingly (not counted above).")
+
+    return lines
+
+
+def _coming_up_items(
+    analysis: Analysis, register: Register, clean: Callable[[str], str]
+) -> list[tuple[date, str]]:
+    """Build dated future worsening items from CH007 and timeline changes."""
+    items: list[tuple[date, int, str, str]] = []
+    ch007_first: set[tuple[str, str, date]] = set()
+
+    for f in analysis.findings:
+        if f.code != "CH007":
+            continue
+        obj_id = f.detail["objective"]
+        asset_id = f.detail["asset"]
+        dt: date = f.detail["date"]
+        ch007_first.add((obj_id, asset_id, dt))
+        events_str = "; ".join(clean(e) for e in f.detail["events"])
+        obj_str = _obj_label(register, obj_id, clean)
+        asset_str = _asset_label(register, asset_id, clean)
+        given_up = f.detail.get("given_up_by", ())
+        if given_up:
+            who = ", ".join(_exc_label(register, eid, clean) for eid in given_up)
+            txt = f"{dt.isoformat()}: {obj_str} on {asset_str} will be given up knowingly by {who} ({events_str})."
+        else:
+            breaking = f.detail.get("breaking", ())
+            involved = _involved_exceptions(breaking)
+            if involved:
+                who = ", ".join(clean(eid) for eid in involved)
+                txt = (
+                    f"{dt.isoformat()}: {obj_str} on {asset_str} will be lost "
+                    f"({events_str}; {who} still open)."
+                )
+            else:
+                txt = f"{dt.isoformat()}: {obj_str} on {asset_str} will be lost ({events_str})."
+        items.append((dt, 0, f"{obj_id}@{asset_id}", txt))
+
+    for ch in analysis.timeline:
+        events_str = "; ".join(clean(e) for e in ch.events)
+        for obj_id, asset_id, bv, av in ch.objective_changes:
+            if av == "lost" and (obj_id, asset_id, ch.date) in ch007_first:
+                continue
+            if (bv == "held" and av in ("leaning", "lost")) or (
+                bv == "leaning" and av == "lost"
+            ):
+                obj_str = _obj_label(register, obj_id, clean)
+                asset_str = _asset_label(register, asset_id, clean)
+                txt = (
+                    f"{ch.date.isoformat()}: {obj_str} on {asset_str} changes from "
+                    f"{OBJ_VERDICT_WORDS[bv]} to {OBJ_VERDICT_WORDS[av]} ({events_str})."
+                )
+                items.append((ch.date, 1, f"{obj_id}@{asset_id}", txt))
+
+        for exc_id, bv, av in ch.exception_changes:
+            if bv != "none" and av != "none" and VERDICT_ORDER[av] < VERDICT_ORDER[bv]:
+                exc_str = _exc_label(register, exc_id, clean)
+                txt = (
+                    f"{ch.date.isoformat()}: {exc_str} worsens from "
+                    f"{VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} ({events_str})."
+                )
+                items.append((ch.date, 2, exc_id, txt))
+            elif bv == "none" and av in ("void", "circular"):
+                exc_str = _exc_label(register, exc_id, clean)
+                txt = (
+                    f"{ch.date.isoformat()}: {exc_str} starts with "
+                    f"{VERDICT_WORDS[av]} ({events_str})."
+                )
+                items.append((ch.date, 2, exc_id, txt))
+
+    items.sort(key=lambda row: (row[0], row[1], row[2]))
+    return [(dt, txt) for dt, _, _, txt in items]
+
+
+def _chained_line(path: dict[str, Any], register: Register, clean: Callable[[str], str]) -> str:
+    steps = path["steps"]
+    first = steps[0]
+    parts = [
+        f"{_exc_label(register, first['from_exception'], clean)} relies on "
+        f"{_ctrl_label(register, first['control'], clean)}"
+    ]
+    for idx, step in enumerate(steps):
+        target_exc = _exc_label(register, step["to_exception"], clean)
+        if idx + 1 < len(steps):
+            next_ctrl = _ctrl_label(register, steps[idx + 1]["control"], clean)
+            parts.append(f"which {target_exc} sets aside, relying on {next_ctrl}")
+        else:
+            end_exc = register.exceptions[path["end_exception"]]
+            assert end_exc.compensated_by is not None
+            end_expr = _render_expr_plain(end_exc.compensated_by, register, clean)
+            parts.append(f"which {target_exc} sets aside, relying on {end_expr} (in place)")
+    return ", ".join(parts) + "."
+
+
+def _load_entries(analysis: Analysis) -> list[Load]:
+    return [
+        ld
+        for ld in analysis.load
+        if ld.exceptions_hit or len(ld.objectives_hit) > len(ld.objectives_hit_without_exceptions)
+    ][:5]
+
+
+def _load_line(ld: Load, register: Register, clean: Callable[[str], str]) -> str:
+    n_exc = len(ld.exceptions_hit)
+    n_obj = len(ld.objectives_hit)
+    n_base = len(ld.objectives_hit_without_exceptions)
+    exc_word = "exception" if n_exc == 1 else "exceptions"
+    obj_word = "protection" if n_obj == 1 else "protections"
+    ctrl_str = _ctrl_label(register, ld.control, clean)
+    return (
+        f"{ctrl_str}: if it failed, {n_exc} {exc_word} would lose {'its' if n_exc == 1 else 'their'} safeguard "
+        f"and {n_obj} {obj_word} would be lost (without the exceptions: {n_base})."
+    )
+
+
+def _format_exc_involvement_line(
+    eid: str,
+    asset_id: str,
+    register: Register,
+    clean: Callable[[str], str],
+) -> str:
+    exc = register.exceptions[eid]
+    title_part = f" ({clean(exc.title)})" if exc.title else ""
+    owner = clean(exc.owner) if exc.owner else "unassigned"
+    approver = clean(exc.approver) if exc.approver else "unspecified"
+    waived = _waived_controls_for_exc(register, exc, asset_id)
+    waived_str = ", ".join(_ctrl_label(register, c, clean) for c in waived)
+    if exc.compensated_by is None:
+        comp_str = "with no compensating safeguard"
+    else:
+        comp_str = f"relying on {_render_expr_plain(exc.compensated_by, register, clean)}"
+    return (
+        f"{clean(eid)}{title_part}, owner: {owner}, approved by {approver} on "
+        f"{exc.approved.isoformat()}; sets aside {waived_str}, {comp_str}."
+    )
+
+
+def _housekeeping_lines(
+    analysis: Analysis, register: Register, clean: Callable[[str], str]
+) -> list[str]:
+    lines: list[str] = []
+    for f in analysis.findings:
+        if f.code == "CH005":
+            exc_str = _exc_label(register, f.subject, clean)
+            owner = clean(f.detail.get("owner") or "") or "unassigned"
+            lines.append(
+                f"Lapsed: {exc_str} expired on {f.detail['expires'].isoformat()} and has not been "
+                f"closed (owner: {owner})."
+            )
+        elif f.code == "CH006":
+            ctrl_str = _ctrl_label(register, f.subject, clean)
+            d = f.detail
+            day_w = "day" if d["days_overdue"] == 1 else "days"
+            lines.append(
+                f"Verification overdue: {ctrl_str} was last verified on {d['verified'].isoformat()}, "
+                f"due {d['due'].isoformat()} ({d['days_overdue']} {day_w} overdue)."
+            )
+        elif f.code == "CH008":
+            exc_str = _exc_label(register, f.subject, clean)
+            owner = clean(f.detail.get("owner") or "") or "unassigned"
+            lines.append(
+                f"No expiry date: {exc_str}, approved on {f.detail['approved'].isoformat()} "
+                f"(owner: {owner})."
+            )
+        elif f.code == "CH009":
+            obj_str = _obj_label(register, f.detail["objective"], clean)
+            asset_str = _asset_label(register, f.detail["asset"], clean)
+            who = ", ".join(_exc_label(register, eid, clean) for eid in f.detail["given_up_by"])
+            lines.append(
+                f"Given up knowingly: {obj_str} on {asset_str} "
+                f"[{clean(f.detail['severity'])}] by {who}."
+            )
+    return lines
+
+
+def _unexplained_void_or_circular(
+    analysis: Analysis,
+    register: Register,
+    explained_in_lost: set[str],
+    clean: Callable[[str], str],
+) -> list[str]:
+    lines: list[str] = []
+    for f in analysis.findings:
+        if f.code == "CH002":
+            members = f.detail["members"]
+            if all(m in explained_in_lost for m in members):
+                continue
+            if f.detail["in_circle"]:
+                if len(members) == 1:
+                    lines.append(
+                        f"{_exc_label(register, members[0], clean)}: circular safeguard relying on itself."
+                    )
+                else:
+                    names = ", ".join(_exc_label(register, m, clean) for m in members)
+                    lines.append(f"Circular safeguard: {names} vouch for each other.")
+            else:
+                lines.append(
+                    f"{_exc_label(register, members[0], clean)}: safeguard depends on a circle of exceptions."
+                )
+        elif f.code == "CH003":
+            if f.subject in explained_in_lost:
+                continue
+            why = "; ".join(clean(p) for p in f.detail.get("reason_phrases", ()))
+            exc_str = _exc_label(register, f.subject, clean)
+            lines.append(f"{exc_str}: {why}." if why else f"{exc_str}: safeguard missing.")
+    return lines
+
+
+def render_text(analysis: Analysis, register: Register) -> str:
+    """Render a plain-language text report wrapped at 100 columns."""
+    clean = _sanitize_text
+    out: list[str] = []
+
+    for hline in _headline_lines(analysis):
+        out.append(_wrap_line(hline, indent="", subsequent_indent=""))
+    out.append(f"As of {analysis.as_of.isoformat()} (looking ahead {analysis.horizon_days} days).")
+
+    explained_in_lost: set[str] = set()
+    ch001 = [f for f in analysis.findings if f.code == "CH001"]
+    if ch001:
+        out.append("")
+        out.append("Lost")
+        for f in ch001:
+            obj_id = f.detail["objective"]
+            asset_id = f.detail["asset"]
+            obj = register.objectives[obj_id]
+            refs_part = f"; refs: {', '.join(clean(r) for r in obj.refs)}" if obj.refs else ""
+            header = (
+                f"- {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)} "
+                f"[severity: {clean(obj.severity)}{refs_part}]"
+            )
+            out.append(_wrap_line(header, indent="", subsequent_indent="  "))
+
+            b = analysis.blames[(obj_id, asset_id)]
+            if b.baseline_lost:
+                missing_text = "; ".join(clean(format_reason(register, r)) for r in f.detail["missing"])
+                out.append(
+                    _wrap_line(
+                        f"No exception is to blame: {missing_text}.",
+                        indent="  ",
+                        subsequent_indent="  ",
+                    )
+                )
+            else:
+                if b.joint:
+                    out.append(
+                        _wrap_line(
+                            "No single exception does this. Each one is fine alone:",
+                            indent="  ",
+                            subsequent_indent="  ",
+                        )
+                    )
+                else:
+                    singles = [g[0] for g in b.breaking if len(g) == 1]
+                    if len(singles) == 1:
+                        lead = f"{clean(singles[0])} alone is enough:"
+                    elif singles:
+                        lead = f"Any of {', '.join(clean(s) for s in singles)} alone is enough:"
+                    else:
+                        lead = "These exceptions together break it:"
+                    out.append(_wrap_line(lead, indent="  ", subsequent_indent="  "))
+
+                involved = _involved_exceptions(b.breaking)
+                explained_in_lost.update(involved)
+                for eid in involved:
+                    line = _format_exc_involvement_line(eid, asset_id, register, clean)
+                    out.append(_wrap_line(line, indent="  * ", subsequent_indent="    "))
+
+                involved_set = set(involved)
+                for circle in analysis.circles:
+                    if len(circle) >= 2 and set(circle) <= involved_set:
+                        if len(circle) == 2:
+                            vouch = (
+                                f"They vouch for each other: {clean(circle[0])} relies on what "
+                                f"{clean(circle[1])} sets aside, and the other way round."
+                            )
+                        else:
+                            names = ", ".join(clean(c) for c in circle)
+                            vouch = f"They vouch for each other in a circle: {names}."
+                        out.append(_wrap_line(vouch, indent="  ", subsequent_indent="  "))
+
+                rep = _repair_phrase(b.repair, clean)
+                if rep:
+                    out.append(_wrap_line(rep, indent="  ", subsequent_indent="  "))
+                if b.truncated:
+                    out.append(
+                        _wrap_line(
+                            "More combinations exist beyond the search limit.",
+                            indent="  ",
+                            subsequent_indent="  ",
+                        )
+                    )
+
+    unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
+    if unexplained:
+        out.append("")
+        out.append("Exceptions whose safeguard is not really there")
+        for line in unexplained:
+            out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
+
+    ch004 = [f for f in analysis.findings if f.code == "CH004"]
+    if ch004:
+        out.append("")
+        out.append("Resting on another exception")
+        for f in ch004:
+            for path in f.detail["chains"]:
+                out.append(
+                    _wrap_line(
+                        _chained_line(path, register, clean),
+                        indent="- ",
+                        subsequent_indent="  ",
+                    )
+                )
+
+    coming = _coming_up_items(analysis, register, clean)
+    if coming:
+        out.append("")
+        out.append("Coming up")
+        for _, line in coming:
+            out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
+
+    hk = _housekeeping_lines(analysis, register, clean)
+    if hk:
+        out.append("")
+        out.append("Housekeeping")
+        for line in hk:
+            out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
+
+    top_load = _load_entries(analysis)
+    if top_load:
+        out.append("")
+        out.append("Carrying the most weight")
+        for ld in top_load:
+            out.append(
+                _wrap_line(_load_line(ld, register, clean), indent="- ", subsequent_indent="  ")
+            )
+
+    return "\n".join(out) + "\n"
+
+
+def render_markdown(analysis: Analysis, register: Register) -> str:
+    """Render a Markdown report with escaped untrusted strings."""
+    clean = _escape_markdown
+    out: list[str] = ["# Cardhouse Report", ""]
+
+    for hline in _headline_lines(analysis):
+        out.append(hline)
+    out.append("")
+    out.append(f"As of {analysis.as_of.isoformat()} (horizon: {analysis.horizon_days} days).")
+
+    explained_in_lost: set[str] = set()
+    ch001 = [f for f in analysis.findings if f.code == "CH001"]
+    if ch001:
+        out.extend(["", "## Lost"])
+        for f in ch001:
+            obj_id = f.detail["objective"]
+            asset_id = f.detail["asset"]
+            obj = register.objectives[obj_id]
+            refs_part = f" | refs: {', '.join(clean(r) for r in obj.refs)}" if obj.refs else ""
+            out.append(
+                f"### {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)}"
+            )
+            out.append(f"- Severity: {clean(obj.severity)}{refs_part}")
+            b = analysis.blames[(obj_id, asset_id)]
+            if b.baseline_lost:
+                missing_text = "; ".join(clean(format_reason(register, r)) for r in f.detail["missing"])
+                out.append(f"- No exception is to blame: {missing_text}.")
+            else:
+                if b.joint:
+                    out.append("- No single exception does this. Each one is fine alone:")
+                else:
+                    singles = [g[0] for g in b.breaking if len(g) == 1]
+                    if len(singles) == 1:
+                        out.append(f"- {clean(singles[0])} alone is enough:")
+                    elif singles:
+                        out.append(f"- Any of {', '.join(clean(s) for s in singles)} alone is enough:")
+                    else:
+                        out.append("- These exceptions together break it:")
+
+                involved = _involved_exceptions(b.breaking)
+                explained_in_lost.update(involved)
+                for eid in involved:
+                    out.append(f"  - {_format_exc_involvement_line(eid, asset_id, register, clean)}")
+
+                involved_set = set(involved)
+                for circle in analysis.circles:
+                    if len(circle) >= 2 and set(circle) <= involved_set:
+                        if len(circle) == 2:
+                            out.append(
+                                f"- They vouch for each other: {clean(circle[0])} relies on what "
+                                f"{clean(circle[1])} sets aside, and the other way round."
+                            )
+                        else:
+                            names = ", ".join(clean(c) for c in circle)
+                            out.append(f"- They vouch for each other in a circle: {names}.")
+                rep = _repair_phrase(b.repair, clean)
+                if rep:
+                    out.append(f"- {rep}")
+                if b.truncated:
+                    out.append("- More combinations exist beyond the search limit.")
+
+    unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
+    if unexplained:
+        out.extend(["", "## Exceptions whose safeguard is not really there"])
+        for line in unexplained:
+            out.append(f"- {line}")
+
+    ch004 = [f for f in analysis.findings if f.code == "CH004"]
+    if ch004:
+        out.extend(["", "## Resting on another exception"])
+        for f in ch004:
+            for path in f.detail["chains"]:
+                out.append(f"- {_chained_line(path, register, clean)}")
+
+    coming = _coming_up_items(analysis, register, clean)
+    if coming:
+        out.extend(["", "## Coming up"])
+        for _, line in coming:
+            out.append(f"- {line}")
+
+    hk = _housekeeping_lines(analysis, register, clean)
+    if hk:
+        out.extend(["", "## Housekeeping"])
+        for line in hk:
+            out.append(f"- {line}")
+
+    top_load = _load_entries(analysis)
+    if top_load:
+        out.extend(["", "## Carrying the most weight"])
+        for ld in top_load:
+            out.append(f"- {_load_line(ld, register, clean)}")
+
+    return "\n".join(out) + "\n"
+
+
+def render_html(analysis: Analysis, register: Register) -> str:
+    """Render a self-contained, CSP-protected, print- and mobile-friendly HTML report."""
+    clean = _escape_html
+    parts: list[str] = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
+        f"<title>Cardhouse Report ({analysis.as_of.isoformat()})</title>",
+        "<style>",
+        ":root {",
+        "  --bg: #ffffff;",
+        "  --fg: #1b1f23;",
+        "  --muted: #57606a;",
+        "  --border: #d0d7de;",
+        "  --card: #f6f8fa;",
+        "  --err-bg: #fff1f0;",
+        "  --err-bd: #cf222e;",
+        "  --warn-bg: #fff8c5;",
+        "  --warn-bd: #9a6700;",
+        "  --ok-bg: #dafbe1;",
+        "  --ok-bd: #1a7f37;",
+        "}",
+        "@media (prefers-color-scheme: dark) {",
+        "  :root {",
+        "    --bg: #0d1117;",
+        "    --fg: #e6edf3;",
+        "    --muted: #8b949e;",
+        "    --border: #30363d;",
+        "    --card: #161b22;",
+        "    --err-bg: #2b1416;",
+        "    --err-bd: #f85149;",
+        "    --warn-bg: #2b2109;",
+        "    --warn-bd: #d29922;",
+        "    --ok-bg: #0f2918;",
+        "    --ok-bd: #3fb950;",
+        "  }",
+        "}",
+        "body {",
+        "  background: var(--bg);",
+        "  color: var(--fg);",
+        '  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
+        "  line-height: 1.5;",
+        "  max-width: 60rem;",
+        "  margin: 0 auto;",
+        "  padding: 1rem;",
+        "}",
+        "h1, h2, h3 { line-height: 1.25; }",
+        ".meta { color: var(--muted); font-size: 0.95rem; }",
+        ".lost-block {",
+        "  border: 1px solid var(--err-bd);",
+        "  background: var(--err-bg);",
+        "  border-radius: 6px;",
+        "  padding: 0.9rem;",
+        "  margin: 0.9rem 0;",
+        "  break-inside: avoid;",
+        "}",
+        ".badge {",
+        "  display: inline-block;",
+        "  padding: 0.1rem 0.45rem;",
+        "  border-radius: 4px;",
+        "  border: 1px solid var(--border);",
+        "  font-size: 0.85rem;",
+        "  font-weight: 600;",
+        "}",
+        ".badge-err { border-color: var(--err-bd); }",
+        ".badge-warn { border-color: var(--warn-bd); background: var(--warn-bg); }",
+        ".badge-ok { border-color: var(--ok-bd); background: var(--ok-bg); }",
+        ".exc-row {",
+        "  display: flex;",
+        "  flex-wrap: wrap;",
+        "  gap: 0.75rem;",
+        "  margin: 0.75rem 0;",
+        "}",
+        ".exc-card {",
+        "  flex: 1 1 15rem;",
+        "  min-width: 0;",
+        "  background: var(--bg);",
+        "  border: 1px solid var(--border);",
+        "  border-radius: 6px;",
+        "  padding: 0.65rem;",
+        "}",
+        ".relies { margin-top: 0.4rem; font-weight: 600; }",
+        ".table-wrap { overflow-x: auto; }",
+        "table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }",
+        "th, td {",
+        "  border: 1px solid var(--border);",
+        "  padding: 0.45rem 0.6rem;",
+        "  text-align: left;",
+        "  vertical-align: top;",
+        "}",
+        "th { background: var(--card); }",
+        "@media print {",
+        "  body { background: #ffffff; color: #000000; max-width: none; }",
+        "  .lost-block, .exc-card { background: #ffffff; break-inside: avoid; }",
+        "}",
+        "</style>",
+        "</head>",
+        "<body>",
+        "<header>",
+        "<h1>Cardhouse report</h1>",
+    ]
+    for hline in _headline_lines(analysis):
+        parts.append(f"<p><strong>{clean(hline)}</strong></p>")
+    parts.append(
+        f'<p class="meta">As of {analysis.as_of.isoformat()} (looking ahead {analysis.horizon_days} days).</p>'
+    )
+    parts.append("</header>")
+
+    explained_in_lost: set[str] = set()
+    ch001 = [f for f in analysis.findings if f.code == "CH001"]
+    if ch001:
+        parts.append("<section><h2>Lost</h2>")
+        for f in ch001:
+            obj_id = f.detail["objective"]
+            asset_id = f.detail["asset"]
+            obj = register.objectives[obj_id]
+            b = analysis.blames[(obj_id, asset_id)]
+            status_word = "Lost together" if b.joint else "Lost"
+            refs_html = (
+                f" &middot; Refs: {', '.join(clean(r) for r in obj.refs)}" if obj.refs else ""
+            )
+            parts.append('<article class="lost-block">')
+            parts.append(
+                f'<h3>{_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)} '
+                f'<span class="badge badge-err">{status_word}</span></h3>'
+            )
+            parts.append(f'<p class="meta">Severity: {clean(obj.severity)}{refs_html}</p>')
+
+            if b.baseline_lost:
+                missing_text = "; ".join(clean(format_reason(register, r)) for r in f.detail["missing"])
+                parts.append(f"<p>No exception is to blame: {missing_text}.</p>")
+            else:
+                if b.joint:
+                    parts.append("<p>No single exception does this. Each one is fine alone:</p>")
+                else:
+                    singles = [g[0] for g in b.breaking if len(g) == 1]
+                    if len(singles) == 1:
+                        parts.append(f"<p>{clean(singles[0])} alone is enough:</p>")
+                    elif singles:
+                        parts.append(
+                            f"<p>Any of {', '.join(clean(s) for s in singles)} alone is enough:</p>"
+                        )
+
+                involved = _involved_exceptions(b.breaking)
+                explained_in_lost.update(involved)
+                parts.append('<div class="exc-row">')
+                for eid in involved:
+                    exc = register.exceptions[eid]
+                    owner = clean(exc.owner) if exc.owner else "unassigned"
+                    approver = clean(exc.approver) if exc.approver else "unspecified"
+                    waived = _waived_controls_for_exc(register, exc, asset_id)
+                    waived_str = ", ".join(_ctrl_label(register, c, clean) for c in waived)
+                    if exc.compensated_by is None:
+                        relies_str = "no compensating safeguard"
+                    else:
+                        relies_str = _render_expr_plain(exc.compensated_by, register, clean)
+                    ev = analysis.exception_verdicts.get(eid)
+                    verdict_word = VERDICT_WORDS[ev.verdict] if ev else ""
+                    parts.append('<div class="exc-card">')
+                    parts.append(
+                        f"<div><strong>{_exc_label(register, eid, clean)}</strong>"
+                        + (f' <span class="badge">{clean(verdict_word)}</span>' if verdict_word else "")
+                        + "</div>"
+                    )
+                    parts.append(
+                        f'<div class="meta">Owner: {owner} &middot; Approved by {approver} on '
+                        f"{exc.approved.isoformat()}</div>"
+                    )
+                    parts.append(f"<div>Sets aside {waived_str}</div>")
+                    parts.append(f'<div class="relies">&rarr; relies on {relies_str}</div>')
+                    parts.append("</div>")
+                parts.append("</div>")
+
+                involved_set = set(involved)
+                for circle in analysis.circles:
+                    if len(circle) >= 2 and set(circle) <= involved_set:
+                        if len(circle) == 2:
+                            parts.append(
+                                f"<p>They vouch for each other: {clean(circle[0])} relies on what "
+                                f"{clean(circle[1])} sets aside, and the other way round.</p>"
+                            )
+                        else:
+                            names = ", ".join(clean(c) for c in circle)
+                            parts.append(f"<p>They vouch for each other in a circle: {names}.</p>")
+
+                rep = _repair_phrase(b.repair, clean)
+                if rep:
+                    parts.append(f"<p><strong>{rep}</strong></p>")
+                if b.truncated:
+                    parts.append("<p>More combinations exist beyond the search limit.</p>")
+            parts.append("</article>")
+        parts.append("</section>")
+
+    unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
+    if unexplained:
+        parts.append("<section><h2>Exceptions whose safeguard is not really there</h2><ul>")
+        for line in unexplained:
+            parts.append(f"<li>{line}</li>")
+        parts.append("</ul></section>")
+
+    ch004 = [f for f in analysis.findings if f.code == "CH004"]
+    if ch004:
+        parts.append("<section><h2>Resting on another exception</h2><ul>")
+        for f in ch004:
+            for path in f.detail["chains"]:
+                parts.append(f"<li>{_chained_line(path, register, clean)}</li>")
+        parts.append("</ul></section>")
+
+    coming = _coming_up_items(analysis, register, clean)
+    if coming:
+        parts.append("<section><h2>Coming up</h2><ul>")
+        for _, line in coming:
+            parts.append(f"<li>{line}</li>")
+        parts.append("</ul></section>")
+
+    hk = _housekeeping_lines(analysis, register, clean)
+    if hk:
+        parts.append("<section><h2>Housekeeping</h2><ul>")
+        for line in hk:
+            parts.append(f"<li>{line}</li>")
+        parts.append("</ul></section>")
+
+    top_load = _load_entries(analysis)
+    if top_load:
+        parts.append("<section><h2>Carrying the most weight</h2><ul>")
+        for ld in top_load:
+            parts.append(f"<li>{_load_line(ld, register, clean)}</li>")
+        parts.append("</ul></section>")
+
+    parts.append("<section><h2>All exceptions</h2>")
+    parts.append('<div class="table-wrap"><table>')
+    parts.append(
+        "<thead><tr><th>ID</th><th>Title</th><th>Owner</th><th>Expiry</th>"
+        "<th>Verdict</th><th>Why</th></tr></thead><tbody>"
+    )
+    for exc in register.exceptions.values():
+        ev = analysis.exception_verdicts.get(exc.id)
+        if ev is not None:
+            verdict_text = VERDICT_WORDS[ev.verdict]
+            why_phrases: list[str] = []
+            seen_why: set[str] = set()
+            for rs in ev.reasons.values():
+                for r in rs:
+                    phrase = clean(format_reason(register, r))
+                    if phrase not in seen_why:
+                        seen_why.add(phrase)
+                        why_phrases.append(phrase)
+            why_text = "; ".join(why_phrases)
+        elif exc.closed is not None and exc.closed <= analysis.as_of:
+            verdict_text = f"closed ({exc.closed.isoformat()})"
+            why_text = ""
+        elif exc.approved > analysis.as_of:
+            verdict_text = f"starts {exc.approved.isoformat()}"
+            why_text = ""
+        else:
+            verdict_text = "not active"
+            why_text = ""
+        expiry_text = exc.expires.isoformat() if exc.expires is not None else "none"
+        owner_text = clean(exc.owner) if exc.owner else ""
+        parts.append(
+            "<tr>"
+            f"<td>{clean(exc.id)}</td>"
+            f"<td>{clean(exc.title)}</td>"
+            f"<td>{owner_text}</td>"
+            f"<td>{expiry_text}</td>"
+            f"<td>{clean(verdict_text)}</td>"
+            f"<td>{why_text}</td>"
+            "</tr>"
+        )
+    parts.append("</tbody></table></div></section>")
+    parts.extend(["</body>", "</html>"])
+    return "\n".join(parts) + "\n"
+
+
+def _reason_dict(register: Register, reason: Reason) -> dict[str, Any]:
+    return {
+        "control": reason.pair[0],
+        "asset": reason.pair[1],
+        "kind": reason.kind,
+        "detail": reason.detail,
+        "message": format_reason(register, reason),
+    }
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Reason):
+        return {
+            "control": value.pair[0],
+            "asset": value.pair[1],
+            "kind": value.kind,
+            "detail": value.detail,
+        }
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def render_json(analysis: Analysis, register: Register) -> str:
+    """Render structured JSON output without sorting keys or escaping non-ASCII."""
+    ch001 = [f for f in analysis.findings if f.code == "CH001"]
+    ch009 = [f for f in analysis.findings if f.code == "CH009"]
+    exc_counts = {k: 0 for k in ("solid", "chained", "circular", "void", "accepted")}
+    for ev in analysis.exception_verdicts.values():
+        exc_counts[ev.verdict] = exc_counts.get(ev.verdict, 0) + 1
+    finding_counts = {"error": 0, "warning": 0, "note": 0}
+    for f in analysis.findings:
+        finding_counts[f.level] = finding_counts.get(f.level, 0) + 1
+
+    held_count = sum(1 for ov in analysis.objective_verdicts if ov.verdict == "held")
+    leaning_count = sum(1 for ov in analysis.objective_verdicts if ov.verdict == "leaning")
+
+    objectives_out: list[dict[str, Any]] = []
+    for ov in analysis.objective_verdicts:
+        obj = register.objectives[ov.objective]
+        b: Blame | None = analysis.blames.get((ov.objective, ov.asset))
+        blame_dict = None
+        if b is not None:
+            blame_dict = {
+                "baseline_lost": b.baseline_lost,
+                "joint": b.joint,
+                "truncated": b.truncated,
+                "breaking": [list(g) for g in b.breaking],
+                "repair": [list(g) for g in b.repair],
+                "given_up_by": list(given_up_by(register, b)),
+            }
+        objectives_out.append(
+            {
+                "objective": ov.objective,
+                "title": obj.title,
+                "asset": ov.asset,
+                "asset_title": register.assets[ov.asset].title,
+                "severity": obj.severity,
+                "refs": list(obj.refs),
+                "verdict": ov.verdict,
+                "on_paper": ov.on_paper,
+                "missing": [_reason_dict(register, r) for r in ov.missing],
+                "blame": blame_dict,
+            }
+        )
+
+    exceptions_out: list[dict[str, Any]] = []
+    for eid, ev in analysis.exception_verdicts.items():
+        exc = register.exceptions[eid]
+        exceptions_out.append(
+            {
+                "id": exc.id,
+                "title": exc.title,
+                "waives": list(exc.waives),
+                "scope": list(exc.scope),
+                "owner": exc.owner,
+                "approver": exc.approver,
+                "approved": exc.approved.isoformat(),
+                "expires": exc.expires.isoformat() if exc.expires is not None else None,
+                "closed": exc.closed.isoformat() if exc.closed is not None else None,
+                "ticket": exc.ticket,
+                "verdict": ev.verdict,
+                "verdict_label": VERDICT_WORDS[ev.verdict],
+                "by_asset": dict(ev.by_asset),
+                "reasons": {
+                    a: [_reason_dict(register, r) for r in rs] for a, rs in ev.reasons.items()
+                },
+            }
+        )
+
+    load_out = [
+        {
+            "control": ld.control,
+            "title": register.controls[ld.control].title,
+            "leaning": list(ld.leaning),
+            "exceptions_hit": list(ld.exceptions_hit),
+            "objectives_hit": [[o, a] for o, a in ld.objectives_hit],
+            "objectives_hit_without_exceptions": [
+                [o, a] for o, a in ld.objectives_hit_without_exceptions
+            ],
+        }
+        for ld in analysis.load
+    ]
+
+    timeline_out = [
+        {
+            "date": ch.date.isoformat(),
+            "events": list(ch.events),
+            "objective_changes": [
+                {"objective": o, "asset": a, "before": bv, "after": av}
+                for o, a, bv, av in ch.objective_changes
+            ],
+            "exception_changes": [
+                {"exception": eid, "before": bv, "after": av}
+                for eid, bv, av in ch.exception_changes
+            ],
+        }
+        for ch in analysis.timeline
+    ]
+
+    findings_out = [
+        {
+            "code": f.code,
+            "level": f.level,
+            "subject": f.subject,
+            "message": f.message,
+            "detail": _json_safe(f.detail),
+        }
+        for f in analysis.findings
+    ]
+
+    payload = {
+        "version": 1,
+        "as_of": analysis.as_of.isoformat(),
+        "horizon_days": analysis.horizon_days,
+        "summary": {
+            "protections_total": len(analysis.objective_verdicts),
+            "protections_held": held_count,
+            "protections_leaning": leaning_count,
+            "protections_lost": len(ch001),
+            "protections_given_up_knowingly": len(ch009),
+            "exceptions_open": len(analysis.exception_verdicts),
+            "exceptions_by_verdict": exc_counts,
+            "findings_by_level": finding_counts,
+        },
+        "objectives": objectives_out,
+        "exceptions": exceptions_out,
+        "circles": [list(c) for c in analysis.circles],
+        "load": load_out,
+        "timeline": timeline_out,
+        "findings": findings_out,
+    }
+    return json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+
+
+def render_comparison(
+    comparison: Comparison,
+    before: Register,
+    after: Register,
+    as_of: date,
+    horizon_days: int,
+    fmt: str,
+) -> str:
+    """Render a propose/diff comparison in text, markdown, or json."""
+    if fmt == "json":
+        payload = {
+            "version": 1,
+            "as_of": as_of.isoformat(),
+            "horizon_days": horizon_days,
+            "bad": comparison.bad,
+            "lost": [
+                {
+                    "objective": obj_id,
+                    "title": after.objectives[obj_id].title,
+                    "asset": asset_id,
+                    "asset_title": after.assets[asset_id].title,
+                    "date": dt.isoformat(),
+                    "breaking": [list(b) for b in breaking],
+                    "given_up_by": list(given_up_by(after, breaking)),
+                }
+                for obj_id, asset_id, dt, breaking in comparison.lost
+            ],
+            "worse": [
+                {
+                    "exception": exc_id,
+                    "title": after.exceptions[exc_id].title,
+                    "owner": after.exceptions[exc_id].owner,
+                    "before": bv,
+                    "after": av,
+                    "date": dt.isoformat(),
+                }
+                for exc_id, bv, av, dt in comparison.worse
+            ],
+            "new": [
+                {
+                    "exception": exc_id,
+                    "title": after.exceptions[exc_id].title,
+                    "owner": after.exceptions[exc_id].owner,
+                    "verdict": v,
+                    "date": dt.isoformat(),
+                }
+                for exc_id, v, dt in comparison.new
+            ],
+            "fixed": [
+                {
+                    "objective": obj_id,
+                    "title": before.objectives[obj_id].title,
+                    "asset": asset_id,
+                    "asset_title": before.assets[asset_id].title,
+                }
+                for obj_id, asset_id in comparison.fixed
+            ],
+        }
+        return json.dumps(payload, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+
+    if fmt not in ("text", "markdown"):
+        raise ValueError(f"unsupported comparison format {fmt!r}")
+
+    clean = _sanitize_text if fmt == "text" else _escape_markdown
+    is_md = fmt == "markdown"
+    out: list[str] = []
+
+    if comparison.bad:
+        headline = "This change breaks protections or safeguards."
+    else:
+        headline = "No new unaccepted losses or broken safeguards."
+
+    if is_md:
+        out.extend(["# Comparison", "", headline, ""])
+    else:
+        out.append(_wrap_line(headline, indent="", subsequent_indent=""))
+    out.append(f"As of {as_of.isoformat()} (looking ahead {horizon_days} days).")
+
+    def _emit(line: str, heading: str) -> None:
+        if is_md:
+            out.append(f"- {line}")
+        else:
+            out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
+
+    if comparison.lost:
+        out.append("")
+        out.append("## Newly lost protections" if is_md else "Newly lost protections")
+        for obj_id, asset_id, dt, breaking in comparison.lost:
+            obj_str = _obj_label(after, obj_id, clean)
+            asset_str = _asset_label(after, asset_id, clean)
+            sev = clean(after.objectives[obj_id].severity)
+            given_up = given_up_by(after, breaking)
+            if given_up:
+                who = ", ".join(_exc_label(after, eid, clean) for eid in given_up)
+                line = (
+                    f"{obj_str} on {asset_str} [{sev}] is given up knowingly from "
+                    f"{dt.isoformat()} by {who}."
+                )
+            else:
+                involved = _involved_exceptions(breaking)
+                if involved:
+                    who = ", ".join(_exc_label(after, eid, clean) for eid in involved)
+                    joint_note = " together" if all(len(b) >= 2 for b in breaking) else ""
+                    line = (
+                        f"{obj_str} on {asset_str} [{sev}] is lost from {dt.isoformat()} "
+                        f"because of {who}{joint_note}."
+                    )
+                else:
+                    line = f"{obj_str} on {asset_str} [{sev}] is lost from {dt.isoformat()}."
+            _emit(line, "lost")
+
+    if comparison.worse:
+        out.append("")
+        out.append("## Existing exceptions affected" if is_md else "Existing exceptions affected")
+        for exc_id, bv, av, dt in comparison.worse:
+            exc = after.exceptions[exc_id]
+            owner = clean(exc.owner) if exc.owner else "unassigned"
+            line = (
+                f"{_exc_label(after, exc_id, clean)} (owner: {owner}): changes from "
+                f"{VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} on {dt.isoformat()}."
+            )
+            _emit(line, "worse")
+
+    if comparison.new:
+        out.append("")
+        out.append("## New exceptions" if is_md else "New exceptions")
+        for exc_id, v, dt in comparison.new:
+            exc = after.exceptions[exc_id]
+            owner = clean(exc.owner) if exc.owner else "unassigned"
+            line = (
+                f"{_exc_label(after, exc_id, clean)} (owner: {owner}): {VERDICT_WORDS[v]} "
+                f"from {dt.isoformat()}."
+            )
+            _emit(line, "new")
+
+    if comparison.fixed:
+        out.append("")
+        out.append("## Restored protections" if is_md else "Restored protections")
+        for obj_id, asset_id in comparison.fixed:
+            obj_str = _obj_label(before, obj_id, clean)
+            asset_str = _asset_label(before, asset_id, clean)
+            _emit(f"{obj_str} on {asset_str} holds again as of {as_of.isoformat()}.", "fixed")
+
+    return "\n".join(out) + "\n"
+
+
+def _describe_pair_reliance(
+    state: State,
+    register: Register,
+    pair: Pair,
+    clean: Callable[[str], str],
+    visited: set[Pair],
+    depth: int = 0,
+) -> list[tuple[int, str]]:
+    """Describe how a single control pair stands or is waived in state."""
+    ctrl_str = _ctrl_label(register, pair[0], clean)
+    asset_str = _asset_label(register, pair[1], clean)
+    if state.direct(pair):
+        return [(depth, f"{ctrl_str} on {asset_str}: in place")]
+
+    waivers = state.waivers(pair)
+    if not waivers or not state.in_place(pair):
+        from cardhouse.engine import _reason_for_pair  # read-only helper using existing state
+
+        r = _reason_for_pair(state, pair)
+        return [(depth, f"{ctrl_str} on {asset_str}: {clean(format_reason(register, r))}")]
+
+    lines: list[tuple[int, str]] = []
+    waiver_names = ", ".join(_exc_label(register, w.id, clean) for w in waivers)
+    if state.effective(pair):
+        status_note = "waived, safeguard holds through another exception"
+    elif state.on_paper(pair):
+        status_note = "waived, circular safeguard"
+    else:
+        status_note = "waived, safeguard missing"
+    lines.append((depth, f"{ctrl_str} on {asset_str}: {status_note} ({waiver_names})"))
+
+    if pair in visited:
+        lines.append((depth + 1, f"(loop back to {ctrl_str} on {asset_str})"))
+        return lines
+
+    next_visited = visited | {pair}
+    for w in waivers:
+        if w.compensated_by is None:
+            lines.append((depth + 1, f"{_exc_label(register, w.id, clean)}: no compensating safeguard"))
+            continue
+        seen_p: set[Pair] = set()
+        for ref in refs(w.compensated_by):
+            np = (ref.control, ref.asset if ref.asset is not None else pair[1])
+            if np in seen_p:
+                continue
+            seen_p.add(np)
+            lines.extend(_describe_pair_reliance(state, register, np, clean, next_visited, depth + 1))
+    return lines
+
+
+def render_explain(analysis: Analysis, register: Register, target_id: str) -> str:
+    """Render a plain-text explanation of an exception, control, or objective."""
+    clean = _sanitize_text
+    out: list[str] = []
+
+    def add_line(text: str, *, indent: str = "", subsequent_indent: str = "  ") -> None:
+        out.append(_wrap_line(text, indent=indent, subsequent_indent=subsequent_indent))
+
+    if target_id in register.exceptions:
+        exc = register.exceptions[target_id]
+        add_line(f"Exception: {_exc_label(register, exc.id, clean)}", subsequent_indent="")
+        add_line(f"Owner: {clean(exc.owner) or 'unassigned'}", subsequent_indent="  ")
+        add_line(f"Approver: {clean(exc.approver) or 'unspecified'}", subsequent_indent="  ")
+        add_line(f"Approved: {exc.approved.isoformat()}", subsequent_indent="  ")
+        add_line(
+            f"Expires: {exc.expires.isoformat() if exc.expires is not None else 'none'}",
+            subsequent_indent="  ",
+        )
+        add_line(
+            f"Closed: {exc.closed.isoformat() if exc.closed is not None else 'not closed'}",
+            subsequent_indent="  ",
+        )
+        if exc.ticket:
+            add_line(f"Ticket: {clean(exc.ticket)}", subsequent_indent="  ")
+        waives_str = ", ".join(_ctrl_label(register, c, clean) for c in exc.waives)
+        scope_str = ", ".join(_asset_label(register, a, clean) for a in exc.scope)
+        add_line(f"Sets aside: {waives_str}", subsequent_indent="  ")
+        add_line(f"Scope: {scope_str}", subsequent_indent="  ")
+        if exc.compensated_by is None:
+            add_line("Safeguard: none (risk accepted openly)", subsequent_indent="  ")
+        else:
+            add_line(
+                f"Safeguard: {_render_expr_plain(exc.compensated_by, register, clean)}",
+                subsequent_indent="  ",
+            )
+
+        ev = analysis.exception_verdicts.get(exc.id)
+        out.append("")
+        if ev is not None:
+            add_line(
+                f"Status on {analysis.as_of.isoformat()}: {VERDICT_WORDS[ev.verdict]}",
+                subsequent_indent="  ",
+            )
+            out.append("Chain of reliance:")
+            for asset_id, av in ev.by_asset.items():
+                add_line(
+                    f"{_asset_label(register, asset_id, clean)}: {VERDICT_WORDS[av]}",
+                    indent="- ",
+                    subsequent_indent="  ",
+                )
+                if exc.compensated_by is not None:
+                    seen_p: set[Pair] = set()
+                    for ref in refs(exc.compensated_by):
+                        np = (ref.control, ref.asset if ref.asset is not None else asset_id)
+                        if np in seen_p:
+                            continue
+                        seen_p.add(np)
+                        for depth, rline in _describe_pair_reliance(
+                            analysis.state, register, np, clean, set(), depth=1
+                        ):
+                            ind = "  " * depth + "* "
+                            sub_ind = "  " * (depth + 1)
+                            add_line(rline, indent=ind, subsequent_indent=sub_ind)
+        elif exc.closed is not None and exc.closed <= analysis.as_of:
+            add_line(
+                f"Status on {analysis.as_of.isoformat()}: closed on {exc.closed.isoformat()}",
+                subsequent_indent="  ",
+            )
+        else:
+            add_line(
+                f"Status on {analysis.as_of.isoformat()}: starts on {exc.approved.isoformat()}",
+                subsequent_indent="  ",
+            )
+
+        waived_pairs = {
+            (c, a)
+            for c in exc.waives
+            for a in exc.scope
+            if a in register.controls[c].applies_to
+        }
+        dep_excs: list[str] = []
+        for other in analysis.state.open:
+            if other.id == exc.id or other.compensated_by is None:
+                continue
+            other_refs = {
+                (r.control, r.asset if r.asset is not None else a)
+                for a in other.scope
+                for r in refs(other.compensated_by)
+            }
+            if other_refs & waived_pairs:
+                dep_excs.append(other.id)
+
+        dep_objs: list[tuple[str, str]] = []
+        for obj in register.objectives.values():
+            for a in obj.assets:
+                obj_pairs = {(r.control, r.asset if r.asset is not None else a) for r in refs(obj.requires)}
+                if obj_pairs & waived_pairs:
+                    dep_objs.append((obj.id, a))
+
+        out.append("")
+        out.append("Who relies on what it sets aside:")
+        if not dep_excs and not dep_objs:
+            add_line("No open exceptions or protections rely on the waived control on these assets.", indent="- ")
+        else:
+            for deid in dep_excs:
+                add_line(f"Exception {_exc_label(register, deid, clean)}", indent="- ")
+            for doid, daid in dep_objs:
+                add_line(
+                    f"Protection {_obj_label(register, doid, clean)} on {_asset_label(register, daid, clean)}",
+                    indent="- ",
+                )
+
+        first_change = None
+        for ch in analysis.timeline:
+            for eid, bv, av in ch.exception_changes:
+                if eid == exc.id:
+                    first_change = (ch.date, bv, av, ch.events)
+                    break
+            if first_change is not None:
+                break
+
+        out.append("")
+        out.append("First future change:")
+        if first_change is None:
+            add_line(f"No verdict change in the next {analysis.horizon_days} days.", indent="- ")
+        else:
+            dt, bv, av, events = first_change
+            bv_w = "not open" if bv == "none" else VERDICT_WORDS[bv]
+            av_w = "closed or expired" if av == "none" else VERDICT_WORDS[av]
+            ev_text = "; ".join(clean(e) for e in events)
+            add_line(f"{dt.isoformat()}: changes from {bv_w} to {av_w} ({ev_text}).", indent="- ")
+
+    elif target_id in register.controls:
+        ctrl = register.controls[target_id]
+        add_line(f"Control: {_ctrl_label(register, ctrl.id, clean)}", subsequent_indent="")
+        add_line(f"Status setting: {clean(ctrl.status)}", subsequent_indent="  ")
+        if ctrl.start is not None:
+            add_line(f"Starts: {ctrl.start.isoformat()}", subsequent_indent="  ")
+        if ctrl.until is not None:
+            add_line(f"Retires: {ctrl.until.isoformat()}", subsequent_indent="  ")
+        if ctrl.verified is not None:
+            ver_line = f"Last verified: {ctrl.verified.isoformat()}"
+            if ctrl.verify_every_days is not None:
+                ver_line += f" (every {ctrl.verify_every_days} days)"
+            add_line(ver_line, subsequent_indent="  ")
+        applies_str = ", ".join(_asset_label(register, a, clean) for a in sorted(ctrl.applies_to))
+        add_line(f"Applies to: {applies_str}", subsequent_indent="  ")
+
+        out.append("")
+        add_line(f"Where it stands on {analysis.as_of.isoformat()}:")
+        for a in sorted(ctrl.applies_to):
+            pair = (ctrl.id, a)
+            asset_str = _asset_label(register, a, clean)
+            if analysis.state.direct(pair):
+                add_line(f"{asset_str}: in place", indent="- ")
+            elif analysis.state.waivers(pair) and analysis.state.in_place(pair):
+                ws = ", ".join(_exc_label(register, w.id, clean) for w in analysis.state.waivers(pair))
+                add_line(f"{asset_str}: set aside by {ws}", indent="- ")
+            else:
+                from cardhouse.engine import _reason_for_pair
+
+                r = _reason_for_pair(analysis.state, pair)
+                add_line(f"{asset_str}: {clean(format_reason(register, r))}", indent="- ")
+
+        leaning = [
+            exc.id
+            for exc in analysis.state.open
+            if exc.compensated_by is not None
+            and any(r.control == ctrl.id for r in refs(exc.compensated_by))
+        ]
+        if leaning:
+            out.append("")
+            out.append("Exceptions leaning on this control:")
+            for eid in leaning:
+                add_line(_exc_label(register, eid, clean), indent="- ")
+
+        ld = next((item for item in analysis.load if item.control == ctrl.id), None)
+        if ld is not None:
+            out.append("")
+            out.append("If this control failed:")
+            add_line(_load_line(ld, register, clean), indent="- ")
+
+        next_events: list[tuple[date, str]] = []
+        if ctrl.start is not None and ctrl.start > analysis.as_of:
+            next_events.append((ctrl.start, "starts"))
+        if ctrl.until is not None and ctrl.until > analysis.as_of:
+            next_events.append((ctrl.until, "retires"))
+        out.append("")
+        out.append("Next scheduled change:")
+        if not next_events:
+            add_line("None scheduled.", indent="- ")
+        else:
+            next_events.sort()
+            add_line(f"{next_events[0][0].isoformat()}: {next_events[0][1]}.", indent="- ")
+
+    elif target_id in register.objectives:
+        obj = register.objectives[target_id]
+        add_line(f"Protection: {_obj_label(register, obj.id, clean)}", subsequent_indent="")
+        add_line(f"Severity: {clean(obj.severity)}", subsequent_indent="  ")
+        if obj.refs:
+            add_line(f"Refs: {', '.join(clean(r) for r in obj.refs)}", subsequent_indent="  ")
+        add_line(
+            f"Requires: {_render_expr_plain(obj.requires, register, clean)}",
+            subsequent_indent="  ",
+        )
+        out.append("")
+        add_line(f"Status on {analysis.as_of.isoformat()}:")
+        for ov in analysis.objective_verdicts:
+            if ov.objective != obj.id:
+                continue
+            asset_str = _asset_label(register, ov.asset, clean)
+            add_line(f"{asset_str}: {OBJ_VERDICT_WORDS[ov.verdict]}", indent="- ")
+            b = analysis.blames.get((ov.objective, ov.asset))
+            if b is not None:
+                if b.baseline_lost:
+                    missing_text = "; ".join(clean(format_reason(register, r)) for r in ov.missing)
+                    add_line(f"Missing: {missing_text}.", indent="  ")
+                else:
+                    given_up = given_up_by(register, b)
+                    if given_up:
+                        who = ", ".join(_exc_label(register, eid, clean) for eid in given_up)
+                        add_line(f"Given up knowingly by {who}.", indent="  ")
+                    else:
+                        involved = ", ".join(_exc_label(register, eid, clean) for eid in _involved_exceptions(b.breaking))
+                        add_line(f"Broken by: {involved}.", indent="  ")
+                    rep = _repair_phrase(b.repair, clean)
+                    if rep:
+                        add_line(rep, indent="  ")
+
+        first_obj_change = None
+        for ch in analysis.timeline:
+            for oid, aid, bv, av in ch.objective_changes:
+                if oid == obj.id:
+                    first_obj_change = (ch.date, aid, bv, av, ch.events)
+                    break
+            if first_obj_change is not None:
+                break
+        out.append("")
+        out.append("First future change:")
+        if first_obj_change is None:
+            add_line(f"No change in the next {analysis.horizon_days} days.", indent="- ")
+        else:
+            dt, aid, bv, av, events = first_obj_change
+            ev_text = "; ".join(clean(e) for e in events)
+            add_line(
+                f"{dt.isoformat()}: {_asset_label(register, aid, clean)} changes from "
+                f"{OBJ_VERDICT_WORDS[bv]} to {OBJ_VERDICT_WORDS[av]} ({ev_text}).",
+                indent="- ",
+            )
+    else:
+        raise KeyError(f"unknown id {target_id!r}")
+
+    related_findings = [
+        f
+        for f in analysis.findings
+        if f.subject == target_id
+        or f.subject.startswith(f"{target_id}@")
+        or (f.code == "CH002" and target_id in f.detail.get("members", ()))
+        or (f.code == "CH009" and target_id in f.detail.get("given_up_by", ()))
+    ]
+    if related_findings:
+        out.append("")
+        out.append("Findings:")
+        for f in related_findings:
+            add_line(f"[{f.code} {f.level}] {clean(f.message)}", indent="- ")
+
+    return "\n".join(out) + "\n"

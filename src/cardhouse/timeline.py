@@ -7,6 +7,7 @@ from datetime import date, timedelta
 
 from cardhouse.engine import (
     VERDICT_ORDER,
+    Blame,
     State,
     blame,
     exception_verdict,
@@ -133,6 +134,25 @@ def timeline(
     return changes
 
 
+def given_up_by(
+    register: Register,
+    blame_or_breaking: Blame | tuple[tuple[str, ...], ...],
+) -> tuple[str, ...]:
+    """Return sorted ids of single uncompensated exceptions that alone break the objective."""
+    breaking = (
+        blame_or_breaking.breaking
+        if isinstance(blame_or_breaking, Blame)
+        else blame_or_breaking
+    )
+    found: set[str] = set()
+    for group in breaking:
+        if len(group) == 1:
+            exc = register.exceptions.get(group[0])
+            if exc is not None and exc.compensated_by is None:
+                found.add(exc.id)
+    return tuple(sorted(found))
+
+
 def compare(
     before: Register,
     after: Register,
@@ -243,8 +263,11 @@ def compare(
                     new_list.append((exc.id, v, dt))
                     break
 
+    has_unaccepted_loss = any(
+        not given_up_by(after, breaking) for _, _, _, breaking in lost_list
+    )
     bad = (
-        bool(lost_list)
+        has_unaccepted_loss
         or newly_bad_existing
         or any(v in ("void", "circular") for _, v, _ in new_list)
     )

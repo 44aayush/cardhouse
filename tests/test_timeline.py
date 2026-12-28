@@ -1,7 +1,7 @@
 from datetime import date
 
 from cardhouse.model import Exc, Ref, parse
-from cardhouse.timeline import compare, event_dates, timeline
+from cardhouse.timeline import compare, event_dates, given_up_by, timeline
 
 
 def _reg(
@@ -228,3 +228,48 @@ def test_compare_propose_and_diff_scenarios():
     cmp_fix = compare(before, after_fixed, as_of, 30)
     assert not cmp_fix.bad
     assert cmp_fix.fixed == (("O-FIXED", "a1"),)
+
+
+def test_given_up_by_and_compare_ch009():
+    as_of = date(2026, 3, 1)
+    before = _reg(
+        controls=[{"id": "C1"}, {"id": "C2"}],
+        objectives=[
+            {"id": "O1", "applies_to": ["a1"], "requires": "C1"},
+            {"id": "O2", "applies_to": ["a1"], "requires": "C2"},
+        ],
+    )
+    # Adding an uncompensated exception gives up O1 knowingly -> listed in lost, bad is False.
+    ex_acc = Exc(
+        id="EX-ACC",
+        title="Accept C1 risk",
+        waives=("C1",),
+        scope=("a1",),
+        compensated_by=None,
+        owner="Sec",
+        approver="CISO",
+        approved=date(2026, 3, 1),
+    )
+    after_acc = before.with_exceptions([ex_acc])
+    assert given_up_by(after_acc, (("EX-ACC",),)) == ("EX-ACC",)
+
+    cmp_acc = compare(before, after_acc, as_of, 30)
+    assert cmp_acc.lost == (("O1", "a1", as_of, (("EX-ACC",),)),)
+    assert cmp_acc.new == (("EX-ACC", "accepted", as_of),)
+    assert not cmp_acc.bad
+
+    # Compensated void exception on O2 still makes bad=True even alongside EX-ACC.
+    ex_bad = Exc(
+        id="EX-BAD",
+        title="Bad waiver",
+        waives=("C2",),
+        scope=("a1",),
+        compensated_by=Ref("C1"),
+        owner="Sec",
+        approver="CISO",
+        approved=date(2026, 3, 1),
+    )
+    after_both = after_acc.with_exceptions([ex_bad])
+    assert given_up_by(after_both, (("EX-BAD",),)) == ()
+    cmp_both = compare(before, after_both, as_of, 30)
+    assert cmp_both.bad
