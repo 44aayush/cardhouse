@@ -1,10 +1,16 @@
 # Copy to .github/workflows/ in the repository that holds your exception register.
-# Every pull request that changes the register shows what the change would break
-# on the summary page of its check, and fails if it breaks something.
+# A pull request that changes the register shows what the change would break on the
+# summary page of its check, and fails if it breaks something. The whole register is
+# checked after every merge and once a week.
 name: exception register
 on:
   pull_request:
     paths: ["register/**"]
+  push:                       # two harmless changes can be harmful once both are merged
+    branches: [main]
+    paths: ["register/**"]
+  schedule:
+    - cron: "0 6 * * 1"       # time passes even when nobody edits the register
 permissions:
   contents: read
 env:
@@ -19,10 +25,16 @@ jobs:
           path: new
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: old
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: What does this change break?
-        run: uvx --from "$CARDHOUSE" cardhouse diff old/register new/register --format markdown >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          if [ -d old/register ]; then
+            uvx --from "$CARDHOUSE" cardhouse diff old/register new/register --format markdown >> "$GITHUB_STEP_SUMMARY"
+          else
+            uvx --from "$CARDHOUSE" cardhouse check new/register --format markdown >> "$GITHUB_STEP_SUMMARY"
+          fi

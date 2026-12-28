@@ -27,5 +27,5 @@ The ingredients (fixpoints, minimal hitting sets) are textbook material. The app
 ## Ideas looked at and dropped
 
 - **Mutation testing for policy code.** [regodrill](https://github.com/adamaKomi/regodrill) already does it for Rego.
-- **How few people could together ship unreviewed code on GitHub.** Close work exists: [BloodHound's GitHub extension](https://bloodhound.specterops.io/opengraph/extensions/github/computed-edges) computes who can effectively get past branch protection, and a draft command in [human-risk-graph](https://github.com/LF3551/human-risk-graph/pull/73) reports who can release a package alone.
+- **How few people could together ship unreviewed code on GitHub.** Close work exists: [BloodHound's GitHub extension](https://bloodhound.specterops.io/opengraph/extensions/github/computed-edges) computes who can effectively get past branch protection, and a command in [human-risk-graph](https://github.com/LF3551/human-risk-graph/pull/73) reports who can release a package alone.
 - **Replaying a new policy over the git history of infrastructure code.** Nothing exact turned up, but it is a thinner idea: a loop around existing scanners.

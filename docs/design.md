@@ -24,7 +24,7 @@ Exception registers track owner, expiry, score and approval. None that we found 
 
 ## Register format
 
-YAML or JSON, one or more files (or directories of *.yaml, *.yml, *.json), merged. Duplicate ids, duplicate YAML keys, unknown fields and dangling references are errors, reported together, with file name and the id concerned.
+YAML or JSON, one or more files (or directories, searched with their subdirectories for *.yaml, *.yml and *.json; names starting with a dot are skipped), merged. YAML anchors and aliases are not accepted. Duplicate ids, duplicate YAML keys, unknown fields and dangling references are errors, reported together, with file name and the id concerned.
 
 ```yaml
 version: 1
@@ -132,7 +132,9 @@ Verdicts change only on event dates: approved, the day after expires, closed, co
 
 ## Proposals and diffs
 
-`propose` adds exceptions from a file and compares before and after on as_of, on every event date in the horizon, and on the approval date of any new exception that starts after the horizon. Exceptions are compared asset by asset. Every distinct step down is reported with its first date, not only the first step: an objective whose breaking sets change later is reported again. It reports objectives newly lost, *other people's* exceptions that get worse (with owner, so they can be told), and the verdict of the new exceptions themselves, each with the first date it happens. `diff` does the same for two versions of a register. Both exit 1 if an objective is newly lost (other than knowingly, see CH009), or an exception newly becomes void or circular on some asset (including one that would have ended by then before the change), or an objective no longer covers an asset that is still in the register. `diff` also lists objectives and controls whose definition changed, because it takes definitions on trust. A failing comparison always shows at least one reason.
+`propose` adds exceptions from a file and compares before and after on as_of, on every event date in the horizon, and on the approval date of any new exception that starts after the horizon. Exceptions are compared asset by asset. Every distinct step down is reported with its first date, not only the first step: an objective whose breaking sets change later is reported again. It reports objectives newly lost, *other people's* exceptions that get worse (with owner, so they can be told), and the verdict of the new exceptions themselves, each with the first date it happens. `diff` does the same for two versions of a register. Both exit 1 if an objective is newly lost (other than knowingly, see CH009), or an exception newly becomes void or circular on some asset (including one that would have ended by then before the change), or an objective no longer covers an asset that is still in the register. `diff` also lists objectives and controls whose definition changed, because it takes definitions on trust. "Newly lost" includes an objective that was given up knowingly before and is now lost without anybody having signed for it. A failing comparison always shows at least one reason.
+
+Deleting is not closing. `diff` fails when an exception that was open on as_of is missing from the new version, and when an asset that had an objective is missing. If an exception is still there but no longer covers an asset or control it covered before, that is listed without failing: the record that remains says who claims the control is back. A restored objective that will be lost again within the horizon says when.
 
 ## Findings
 
@@ -143,13 +145,13 @@ Verdicts change only on event dates: approved, the day after expires, closed, co
 | CH003 | error | void compensation |
 | CH004 | warning | chained compensation |
 | CH005 | warning | lapsed: past its expiry and never closed |
-| CH006 | warning | a control that exceptions lean on is overdue for verification |
+| CH006 | warning | a control that open exceptions lean on, or that a protection still standing needs, is overdue for verification |
 | CH007 | warning | objective held today will be lost within the horizon |
 | CH008 | note | exception without expiry |
 | CH009 | warning | objective given up knowingly: one openly accepted risk is enough to lose it |
 | CH010 | warning | objective held only by substitutes, with the controls that really stand; says so when one is double counted |
 
-CH009 replaces CH001 when at least one breaking set is a single exception that claims no compensation. Somebody signed for that loss, so it must not drown out the losses nobody knows about. The same rule applies to `propose` and `diff`: a newly lost objective of this kind is reported but does not make them fail.
+CH009 replaces CH001 when at least one breaking set is a single exception that claims no compensation and whose approval is still valid on that date. Somebody signed for that loss, so it must not drown out the losses nobody knows about. Once the approval has run out nobody is signing for it any more, and the loss is an ordinary CH001. When other exceptions would break the same objective without the accepted one, the finding names them too. The same rule applies to `propose` and `diff`: a newly lost objective of this kind is reported but does not make them fail.
 
 Exit codes: 0 nothing at or above --fail-on (default error), 1 findings, 2 bad input or usage.
 
