@@ -1,0 +1,142 @@
+# cardhouse: design
+
+Date: 2026-12-28
+
+## The problem
+
+Security exceptions (waivers, risk acceptances) are approved one at a time. Each names a compensating control: "no MFA on the payroll system, but it is only reachable over the VPN". Months later somebody else approves "the payroll vendor may connect without the VPN, but they must use MFA". Both approvals were reasonable. Together, nothing is left.
+
+Exception registers track owner, expiry, score and approval. None that we found (see prior-art.md) checks whether the compensating control an exception rests on is itself waived, failed, retired, or absent from the system in question. cardhouse does that.
+
+## Goals
+
+- Say, for every exception, whether its compensation really stands.
+- Say, for every protection objective on every asset, whether it still holds once all exceptions are taken together, and name the smallest sets of exceptions that break it and the smallest sets to revoke that restore it.
+- Answer the approver's question before signing: would this new exception break something, now or later?
+- Show what will break in future, for example when a control retires before the exceptions that lean on it end.
+- Run offline on a plain YAML file, in CI.
+
+## Non-goals
+
+- Not a register with workflow, approvals or a database.
+- Not a judge of whether a compensating control is *adequate*. People declare that; cardhouse checks that it is *there*.
+- Not a scanner. Control status is what the register says.
+
+## Register format
+
+YAML or JSON, one or more files (or directories of *.yaml, *.yml, *.json), merged. Duplicate ids, duplicate YAML keys, unknown fields and dangling references are errors, reported together, with file name and the id concerned.
+
+```yaml
+version: 1
+assets:
+  - id: payroll-db
+    title: Payroll database        # optional
+    groups: [payroll, prod]        # optional
+controls:
+  - id: C-VPN
+    title: Reachable only over the staff VPN
+    applies_to: [prod]             # asset ids or groups; default every asset
+    status: in_force               # in_force (default) | failed | planned
+    from: 2025-01-01               # optional, first day in force
+    until: 2027-03-01              # optional, first day no longer in force
+    verified: 2026-10-01           # optional, last time somebody tested it
+    verify_every_days: 90          # optional, needs verified
+objectives:
+  - id: O-ADMIN
+    title: Only staff can reach admin access
+    applies_to: [payroll]
+    requires: {all: [C-MFA, {any: [C-VPN, C-IPALLOW]}]}
+    severity: high                 # low | medium | high (default) | critical
+    refs: ["NIS2 Art. 21(2)(i)"]   # optional free text
+exceptions:
+  - id: EX-1
+    title: No MFA on payroll
+    waives: [C-MFA]                # one id or a list
+    scope: [payroll]               # asset ids or groups, or ["*"]; required
+    compensated_by: C-VPN          # expression; leave out for an openly accepted risk
+    owner: Finance IT              # optional
+    approver: CISO                 # optional
+    approved: 2026-02-10           # required, first day it applies
+    expires: 2027-02-10            # optional, last day it is valid
+    closed: 2026-12-01             # optional, day the control was confirmed back in place
+    ticket: SEC-123                # optional
+```
+
+An asset id and a group may not share a name. An exception's scope must match at least one asset. A waived control that does not apply to some asset in scope is ignored for that asset; if it applies to none of them that is an error.
+
+**Expressions.** A string is a control on the asset being evaluated. `C-WAF@gateway` is that control on another named asset. A list means all. `{all: [...]}`, `{any: [...]}`, `{at_least: 2, of: [...]}` nest freely. Empty lists are errors, and at_least must be between 1 and the number of items.
+
+## Semantics
+
+Everything is evaluated on pairs *(control, asset)* at a date *d*.
+
+**In place.** A pair is *in place* if the control applies to the asset, its status is in_force and from <= d < until.
+
+**Open exceptions.** An exception is open at d if approved <= d, and it is not closed by d (closed <= d means closed), and either d <= expires, or there is no expiry, or it had already lapsed on the as-of date (expires < as_of, and not closed by as_of). An expiry date passing does not bring a control back; only `closed` does. For *future* expiries we assume the plan is kept and the control returns the day after, unless --assume-lapse is given, in which case they stay open too.
+
+A pair is *waived* if an open exception waives that control and has that asset in scope (and the control applies there).
+
+**Three readings of the same register.** For a pair p:
+
+- direct(p): in place and not waived.
+- effective(p): if p is waived, every open exception covering p must have its compensation satisfied (an exception with no compensation never is); otherwise p must be in place. Compensations are themselves evaluated with effective. This is recursive; cardhouse takes the **least fixpoint**: start from nothing and add only what is supported.
+- on_paper(p): the same equations, **greatest fixpoint**: start by believing everything and remove only what is contradicted. This is what one-at-a-time review believes.
+
+All operators are monotone (expressions have no negation), so both fixpoints exist, and direct implies effective implies on_paper. A pair that is on_paper but not effective is held up only by a circle of exceptions vouching for each other.
+
+**Exception verdicts**, per asset in scope, the worst one being the exception's verdict. Order from worst: void, circular, chained, accepted, solid.
+
+| verdict | meaning |
+| --- | --- |
+| accepted | no compensation claimed; an openly accepted risk |
+| solid | compensation satisfied using direct |
+| chained | satisfied using effective but not direct: rests on another exception's compensation |
+| circular | satisfied using on_paper but not effective |
+| void | not satisfied even on_paper |
+
+Each not-solid verdict carries reasons: for each control in the compensation that is not direct, why: not applied to this asset, failed, planned, not yet started, retired on a date, or waived by a named exception.
+
+**Objective verdicts**, per asset it applies to: held (requires satisfied by direct), leaning (by effective only), lost (not by effective). Lost ones also carry on_paper: true when the greatest fixpoint says it is held.
+
+## Who broke it, and how to repair it
+
+For a lost objective let E be the open exceptions, and f(S) = "the objective is effective when only the exceptions in S apply". Removing an exception gives a waived pair back only if that pair is otherwise in place. For a pair that is *not* in place, its exceptions are kept whatever S is, because revoking the paper would not bring the control back. With that rule f is monotone decreasing in S.
+
+- If f({}) is false the objective is lost with no exception to blame: report the missing controls instead.
+- **Breaking sets**: minimal S with f(S) false. If every breaking set has two or more members, no exception is at fault alone: each passes review by itself. This is the headline finding, called a *joint* loss.
+- **Repair sets**: minimal R with f(E minus R) true. These are the minimal hitting sets of the breaking sets.
+
+Both are found together by dualize-and-advance: keep the breaking sets found so far, compute their minimal hitting sets H, test f(E minus H); a failure is shrunk to a new breaking set, a success is a repair set; stop when every H succeeds. Only exceptions in the objective's cone of influence are considered. A cap (default 50 of each) sets a `truncated` flag, never silently.
+
+## Load
+
+For each control, simulate it failing everywhere it is currently direct, and count exceptions that newly become void or circular and objective/asset pairs newly lost; compare with the pairs that would be lost by the same failure if there were no exceptions. The difference is load that exceptions have put on that control.
+
+## Time
+
+Verdicts change only on event dates: approved, the day after expires, closed, control from and until. The timeline evaluates each event date between as_of and as_of + horizon and reports each change of an objective or exception verdict with the events of that day.
+
+## Proposals and diffs
+
+`propose` adds exceptions from a file and compares before and after on as_of and on every event date in the horizon. It reports objectives newly lost, *other people's* exceptions that get worse (with owner, so they can be told), and the verdict of the new exceptions themselves, each with the first date it happens. `diff` does the same for two versions of a register. Both exit 1 if an objective is newly lost, or an exception newly becomes void or circular.
+
+## Findings
+
+| code | level | meaning |
+| --- | --- | --- |
+| CH001 | error | objective lost |
+| CH002 | error | circular compensation |
+| CH003 | error | void compensation |
+| CH004 | warning | chained compensation |
+| CH005 | warning | lapsed: past its expiry and never closed |
+| CH006 | warning | a control that exceptions lean on is overdue for verification |
+| CH007 | warning | objective held today will be lost within the horizon |
+| CH008 | note | exception without expiry |
+
+Exit codes: 0 nothing at or above --fail-on (default error), 1 findings, 2 bad input or usage.
+
+## Modules
+
+model.py (dataclasses, loading, validation, expressions), engine.py (state at a date, fixpoints, verdicts, blame, load), timeline.py (events, timeline, compare), findings.py, report.py (text, markdown, html, json), cli.py, csvimport.py, examples/.
+
+Python 3.11+, PyYAML the only dependency.
