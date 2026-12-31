@@ -1082,6 +1082,38 @@ _ONE = "ID,Control,System,Compensating Control,Approved\nE1,Patching,Payroll,\"{
         "VPN until March 2026",
         "no MFA except via VPN",
         "MFA not possible without VPN",
+        "VPN access requested via ServiceNow",
+        "PAM access requested through ticket SEC-12",
+        "Failed backups since March",
+        "Missing backups",
+        "Logging: no network connectivity to the SIEM",
+        "Logging: no external connectivity to the SIEM",
+        "MFA has no network connection",
+        "MFA has no internet connection",
+        "Not yet possible without MFA licence",
+        "Cannot be enforced without VPN replacement",
+        "VPN not available from outside",
+        "VPN not reachable from outside",
+        "MFA, it is disabled",
+        "MFA, although not enforced",
+        "MFA; status: disabled",
+        "MFA, no enforcement",
+        "VPN, vendors excluded",
+        "MFA, vendors exempt",
+        "VPN, users can bypass it",
+        "MFA by March 2099",
+        "MFA by end of 2099",
+        "MFA by 31/12/2099",
+        "MFA expected in 2099",
+        "MFA postponed",
+        "MFA on hold",
+        "MFA stopped working",
+        "MFA unsupported",
+        "MFA lapsed",
+        "MFA on roadmap",
+        "MFA under procurement",
+        "MFA out of order",
+        "MFA target date Q1 2099",
     ],
 )
 def test_safeguard_that_is_not_there_is_reported(tmp_path, capsys, text):
@@ -1108,6 +1140,8 @@ def test_safeguard_that_is_not_there_is_reported(tmp_path, capsys, text):
         "Network segmentation: no route to production",
         "Firewall rules, default deny, no inbound traffic",
         "Manual review, once a week",
+        "VPN, failed login monitoring",
+        "VPN, users cannot bypass it",
         "MFA from 2020",
         "Access only via VPN, all sessions are recorded, no customer data leaves the EU",
     ],
@@ -1119,10 +1153,23 @@ def test_ordinary_sentence_about_a_working_safeguard_is_no_alarm(tmp_path, capsy
 
 
 def test_refusal_that_gives_its_reason_and_refusal_that_offers_a_control(tmp_path, capsys):
-    for text in ("N/A - vendor does not support MFA", "None (patching breaks the application)"):
-        code, said = _import_and_check(tmp_path, capsys, _ONE.format(text))
+    mfa = _ONE.replace("Patching", "MFA")
+    for row, text in (
+        (mfa, "N/A - vendor does not support MFA"),
+        (mfa, "Risk accepted because MFA is not possible"),
+        (_ONE, "None (patching breaks the application)"),
+    ):
+        code, said = _import_and_check(tmp_path, capsys, row.format(text))
         assert code == 0 and "as no compensating control" in said
-    for text in ("None except VPN", "Risk accepted, VPN in place, no MFA"):
+    for text in (
+        "None except VPN",
+        "Risk accepted, VPN in place, no MFA",
+        "None of the servers is reachable without VPN",
+        "Nothing is reachable without VPN",
+        "Not possible to bypass the VPN",
+        "Risk accepted as VPN is not bypassable",
+        "No mitigation as VPN is not optional",
+    ):
         with pytest.raises(CsvImportError, match="starts with a refusal"):
             parse_csv_text(_ONE.format(text))
 
@@ -1162,13 +1209,44 @@ def test_control_names_link_rows_and_codes_still_work(tmp_path, capsys):
     assert "mapped control_code <- 'Control ID'" in said
 
 
+@pytest.mark.parametrize(
+    "one, two",
+    [
+        ('E1,IA-2,"Identification, authentication",Payroll,AC-17', "E2,AC-17,VPN,Payroll,IA-2"),
+        ('E1,"IA-2;IA-5",MFA,Payroll,AC-17', "E2,AC-17,VPN,Payroll,IA-2"),
+        ("E1,IA-2,MFA,Payroll,See AC-17", "E2,AC-17,VPN,Payroll,Covered by IA-2"),
+        ("E1,IA-2,Identity proof,Payroll,See AC-17", "E2,AC-17,Remote rules,Payroll,per IA-2"),
+    ],
+)
+def test_control_codes_link_rows_when_names_do_not(tmp_path, capsys, one, two):
+    text = (
+        "ID,Control ID,Control Name,System,Compensating Control,Approved\n"
+        f"{one},2026-02-10\n{two},2026-02-10\n"
+    )
+    assert _import_and_check(tmp_path, capsys, text)[0] == 1
+
+
+def test_start_month_is_compared_with_the_given_date():
+    text = _ONE.format("MFA from October 2026")
+    for today, planned in ((date(2026, 2, 15), True), (date(2026, 11, 1), False)):
+        doc = yaml.safe_load(parse_csv_text(text, today=today))
+        assert (doc["exceptions"][0]["compensated_by"] != "C-MFA") is planned
+
+
 def test_status_of_the_compensating_control_is_read(tmp_path, capsys):
     text = (
         "ID,Control,System,Compensating Control,Compensating Control Status,Approved\n"
         "E1,MFA,Payroll,VPN,{},2026-02-10\n"
     )
     assert _import_and_check(tmp_path, capsys, text.format("Not implemented"))[0] == 1
-    assert _import_and_check(tmp_path, capsys, text.format("Implemented"))[0] == 0
+    assert _import_and_check(tmp_path, capsys, text.format("Implemented but not effective"))[0] == 1
+    for state in ("Implemented", "Effective - tested 2026-01", "2026-02-01"):
+        assert _import_and_check(tmp_path, capsys, text.format(state))[0] == 0
+    code, said = _import_and_check(tmp_path, capsys, text.format(""))
+    assert code == 0 and "is empty" in said
+    by = text.replace("Compensating Control Status", "Mitigation implemented by")
+    code, said = _import_and_check(tmp_path, capsys, by.format("Someone"))
+    assert code == 0 and "was not used" in said
 
 
 def test_vague_systems_and_accounts(tmp_path, capsys):

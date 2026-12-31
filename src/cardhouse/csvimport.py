@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import csv
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import date
 import difflib
 import io
@@ -348,6 +349,10 @@ _GENERIC_ACCOUNTS: frozenset[str] = frozenset(
         "–",
     }
 )
+_IN_PLACE_START_RE = re.compile(
+    r"(?:(?:yes|fully|already)\W+)*(?:yes|implemented|in place|in force|active|effective|operational|"
+    r"operating|enabled|completed?|done|live|verified)\b"
+)
 _COMP_IN_PLACE: frozenset[str] = frozenset(
     {
         "",
@@ -534,9 +539,12 @@ _PLANNED_RE = re.compile(
     r"(?<!\w)(?:"
     r"planned|pending|to\s+be|will\s+be|should\s+be|tbd|tbc|upcoming|not\s+yet|scheduled|"
     r"rollout|roll[\s-]+out|in\s+progress|by\s+q[1-4]|to\s+follow|pilot(?:ing|ed)?|optional|awaiting|"
-    r"(?:by|until)\s+20\d{2}|(?:by|in|until|for|from)\s+q[1-4]|"
+    r"expected\s+(?:in|by|from|for)|"
+    rf"by\s+(?:(?:the\s+)?end\s+of\s+|early\s+|mid\s+|late\s+)?(?:{_MONTH_WORD}\.?\s+)?20\d{{2}}|"
+    r"by\s+\d{1,4}[./\s]\d{1,2}[./\s]\d{1,4}|"
+    r"until\s+20\d{2}|(?:by|in|until|for|from)\s+q[1-4]|"
     r"being\s+(?:implemented|deployed|rolled\s+out|installed|introduced|procured|set\s+up|built)|"
-    r"under\s+(?:construction|review|development|evaluation|consideration)|"
+    r"target\s+date|go\s+live|roadmap|under\s+(?:procurement|construction|review|development|evaluation|consideration)|"
     r"implementation\s+underway|(?<!as\s)recommended(?!\s+by)|"
     r"future|proposed|requested|considering|evaluating|"
     rf"(?:if|when|where|once)\s+{_CONDITION}|"
@@ -548,14 +556,15 @@ _PLANNED_RE = re.compile(
 )
 _FUTURE_START_RE = re.compile(
     r"(?<!\w)(?:from|starting|starts|as\s+of|effective)\s+(?:in\s+|on\s+)?"
-    rf"(?:(?:early|mid|late)\s+)?(?:\d{{1,2}}\.?\s+)?(?:{_MONTH_WORD}\.?\s+)?(20\d{{2}})(?!\w)",
+    rf"(?:(?:early|mid|late)\s+)?(?:\d{{1,2}}\.?\s+)?(?:({_MONTH_WORD})\.?\s+)?(20\d{{2}})(?!\w)",
     re.IGNORECASE,
 )
 _ABSENT_RE = re.compile(
     r"(?<!\w)(?:"
     r"no|not|without|disabled|lacks|missing|cannot|can't|isn't|aren't|won't|doesn't|don't|"
     r"never|unavailable|removed|retired|decommissioned|deactivated|suspended|inactive|"
-    r"discontinued|phased\s+out|bypassed|waived|paused|revoked|replaced\s+by|outage|"
+    r"discontinued|phased\s+out|bypass(?:ed|es)?|waived|paused|revoked|replaced\s+by|outage|"
+    r"excluded|exempt(?:ed)?|postponed|deferred|delayed|on\s+hold|withdrawn|stopped|unsupported|lapsed|nonexistent|out\s+of\s+order|"
     r"turned\s+off|switched\s+off|failed|fails|broken|expired|ended|"
     r"except|excluding|unless|partial|partially|former|previously"
     r")(?!\w)",
@@ -574,20 +583,51 @@ _HARMLESS_RES: tuple[re.Pattern[str], ...] = tuple(
         r"\b(?:with\s+no|without|no)\s+(?:any\s+)?exceptions?\b(?!\s+\w)",
         r"\b(?:blocks?|blocked|blocking|den(?:y|ies|ied)|closed|closes)\b[^.;,]*?\b(?:except|excluding)"
         r"(?:\s+for)?\s+(?:(?:tcp|udp)\s+)?ports?\b",
-        r"(?:^|[,;(]\s*|\b(?:on|for|of|after|about|by|from|all|any|detects?|blocks?|reviews?|reports?|"
-        r"logs?|locks?|flags?|monitors?|repeated|multiple)\s+)"
-        rf"(?:failed|disabled|expired|former|inactive|suspended|missing|revoked)\s+{_THINGS_WATCHED}\b",
-        r"\b(?:access|approval|rights|privileges?|sessions?|accounts?)\b[^.;,]{0,40}?\brequested\s+"
-        r"(?:via|through|in|using)\b",
+        r"\b(?:failed|disabled|expired|former|inactive|suspended|missing|revoked)\s+"
+        rf"{_THINGS_WATCHED}\s+(?:monitoring|alerts?|alerting|detection|reports?|reporting|reviews?|lockout)\b",
+        r"\b(?:cannot|can't|can\s+not|not)\s+(?:be\s+)?bypass(?:ed|able)?\b",
         r"\bnever\s+(?:been\s+)?(?:deleted|overwritten|shared|reused|altered|modified|expires?)\b",
-        r"\bno\s+(?:(?:direct|inbound|incoming|outbound|external|public|internet|network|remote)\s+)+"
-        r"(?:access|traffic|connections?|connectivity|exposure|routes?|log\s?ins?)\b(?!\s+(?:control|yet))",
-        r"\bno\s+routes?\s+(?:to|from|into)\b",
         r"\bno\s+(?:customer|personal|sensitive|production|company)\s+data\b",
-        r"\bnot\s+(?:\w+ly\s+)?(?:reachable|accessible|exposed|connected|visible|routable|published|"
-        r"available)\s+(?:from|to|on|via)\s+(?:the\s+)?(?:public\s+)?(?:internet|outside)\b",
         r"\bnot\s+internet\s+facing\b",
     )
+)
+# Harmless only if the words around them name no control: before the match, in it, or after it.
+_HARMLESS_UNLESS_NAMED: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), where)
+    for p, where in (
+        (
+            r"\b(?:on|for|of|after|about|by|from|all|any|detects?|blocks?|reviews?|reports?|logs?|"
+            r"locks?|flags?|monitors?|repeated|multiple)\s+"
+            r"(?:failed|disabled|expired|former|inactive|suspended|missing|revoked)\s+"
+            rf"{_THINGS_WATCHED}\b",
+            "match",
+        ),
+        (
+            r"(?<!has\s)(?<!have\s)\bno\s+(?:(?:direct|inbound|incoming|outbound|external|public|"
+            r"internet|remote)\s+)+(?:access|traffic|connections?|connectivity|exposure|routes?|"
+            r"log\s?ins?)\b(?!\s+(?:control|yet))",
+            "after",
+        ),
+        (r"(?<!has\s)(?<!have\s)\bno\s+routes?\s+(?:to|from|into)\b", "after"),
+        (
+            r"\bnot\s+(?:\w+ly\s+)?(?:reachable|accessible|exposed|connected|visible|routable|"
+            r"published)\s+(?:from|to|on|via)\s+(?:the\s+)?(?:public\s+)?(?:internet|outside)\b",
+            "before",
+        ),
+    )
+)
+_TODAY: ContextVar[date | None] = ContextVar("cardhouse_import_today", default=None)
+_CLAUSE_END_RE = re.compile(r"[.;,:()]")
+_REQUESTED_VIA_RE = re.compile(
+    r"(?P<before>[^.;,:]*?)\brequested\s+(?:via|through|in|using)\b(?P<after>[^.;,:]*)", re.IGNORECASE
+)
+_ACCESS_WORD_RE = re.compile(
+    r"\b(?:access\w*|log\s?ins?|log\s?ons?|sign\s?ins?|reach\w*|connect\w*|entry|enter|sessions?|traffic)\b",
+    re.IGNORECASE,
+)
+_NOT_ABOUT_ACCESS_RE = re.compile(r"\b(?:yet|enforced?|implemented|deployed|installed|enabled)\b", re.IGNORECASE)
+_WAY_IN_WORDS: frozenset[str] = frozenset(
+    {"approved", "valid", "approval", "or", "first", "token", "login", "session", "client", "tunnel"}
 )
 _NO_WAY_AROUND_RE = re.compile(
     r"(?P<before>[^.;:]*?)\b(?:no|not|never|cannot|can't|isn't|aren't|won't|denied|blocked|impossible)\b"
@@ -595,15 +635,18 @@ _NO_WAY_AROUND_RE = re.compile(
     re.IGNORECASE,
 )
 _QUALIFIER_LEAD_RE = re.compile(
-    r"(?:(?:but|and|currently|now|which|that|is|are|was|has|have|been|temporarily|still|only)\s+)*",
+    r"(?:(?:but|and|currently|now|which|that|it|this|although|though|status|state|is|are|was|has|have|been|"
+    r"temporarily|still|only)\s*:?\s+)*",
     re.IGNORECASE,
 )
+_LEAVES_SOME_OUT_RE = re.compile(r"\b(?:excluded|exempt(?:ed)?|bypass(?:ed|es)?)\b", re.IGNORECASE)
 _CONDITIONAL_START_RE = re.compile(
     r"(?:if|unless|subject\s+to|once(?!\s+(?:a|an|per|every|each|daily|weekly|monthly)\b))(?!\w)",
     re.IGNORECASE,
 )
 _OTHER_THAN_RE = re.compile(
-    r"\b(?:except|excluding|other\s+than|besides|apart\s+from|aside\s+from|beyond|only|unless)\b",
+    r"\b(?:except|excluding|other\s+than|besides|apart\s+from|aside\s+from|beyond|only|unless|"
+    r"without|bypass\w*)\b",
     re.IGNORECASE,
 )
 
@@ -1063,8 +1106,8 @@ def _read_rows_and_header(
         stated = [
             h
             for h in about_comp
-            if re.search(r"\b(?:status|state|implemented|in place)\b", _normalize_header(h))
-            and "date" not in _normalize_header(h)
+            if re.search(r"\b(?:status|state|implemented|effective|in place)\b", _normalize_header(h))
+            and not re.search(r"\bdate\b|\b(?:by|on|owner)$", _normalize_header(h))
         ]
         if len(stated) == 1 and headers.count(stated[0]) == 1:
             col_map["compensation_status"] = (headers.index(stated[0]), stated[0])
@@ -1609,13 +1652,39 @@ def _without_harmless_wording(text: str) -> str:
     """Drop phrases like 'no access without VPN' whose negative words do not mean 'missing'."""
 
     def _keep_the_way(m: re.Match[str]) -> str:
-        if concepts(m["before"]) or concepts(m["mid"]) or not concepts(m["after"]):
+        lead = f"{m['before']} {m['mid']}"
+        named, leftovers = concepts_and_leftovers(m["after"])
+        if (
+            not named
+            or concepts(m["before"])
+            or concepts(m["mid"])
+            or not _ACCESS_WORD_RE.search(lead)
+            or _NOT_ABOUT_ACCESS_RE.search(lead)
+            or any(w not in _HARMLESS_CONCEPT_WORDS and w not in _WAY_IN_WORDS for w in leftovers)
+        ):
             return m[0]
         return m["after"]
 
+    def _keep_the_desk(m: re.Match[str]) -> str:
+        if concepts(m["before"]) or not concepts(m["after"]):
+            return m[0]
+        return f"{m['before']} {m['after']}"
+
     text = _NO_WAY_AROUND_RE.sub(_keep_the_way, text.replace("-", " "))
+    text = _REQUESTED_VIA_RE.sub(_keep_the_desk, text)
     for pat in _HARMLESS_RES:
         text = pat.sub(" ", text)
+    for pat, where in _HARMLESS_UNLESS_NAMED:
+
+        def _drop(m: re.Match[str], where: str = where) -> str:
+            around = {
+                "match": m[0],
+                "before": _CLAUSE_END_RE.split(m.string[: m.start()])[-1],
+                "after": _CLAUSE_END_RE.split(m.string[m.end() :])[0],
+            }[where]
+            return m[0] if concepts(around) else " "
+
+        text = pat.sub(_drop, text)
     return text
 
 
@@ -1628,11 +1697,27 @@ def _classify_absent_text(text: str) -> str | None:
     rest = _without_harmless_wording(cleaned)
     if _PLANNED_RE.search(rest):
         return "planned"
-    if any(int(m.group(1)) > date.today().year for m in _FUTURE_START_RE.finditer(rest)):
-        return "planned"
+    today = _TODAY.get() or date.today()
+    for m in _FUTURE_START_RE.finditer(rest):
+        month = _MONTHS.get(m.group(1).lower(), 1) if m.group(1) else 1
+        if date(int(m.group(2)), month, 1) > today:
+            return "planned"
     if _ABSENT_RE.search(rest):
         return "negated"
     return None
+
+
+def _says_in_place(state: str, today: date) -> bool:
+    """True if a status like 'Effective - tested' or a past date says the safeguard is there."""
+    text = state.casefold().strip(" .")
+    if text in _COMP_IN_PLACE:
+        return True
+    if _IN_PLACE_START_RE.match(text):
+        return _classify_absent_text(state) is None
+    token = _parse_date_token(state, 0, "", today=today)
+    if token.kind == "ok" and token.value is not None:
+        return token.value <= today
+    return token.kind == "ambig" and token.year < today.year
 
 
 def _joins_previous(piece: str) -> bool:
@@ -1642,8 +1727,10 @@ def _joins_previous(piece: str) -> bool:
     rest = _without_harmless_wording(_normalize_apostrophes(piece)).strip()
     lead = _QUALIFIER_LEAD_RE.match(rest)
     pos = lead.end() if lead else 0
-    if re.match(r"no\s+(?!longer\b)\w", rest[pos:], re.IGNORECASE):
+    if re.match(r"no\s+(?!(?:longer|enforcement|coverage|licen[cs]e)\b)\w", rest[pos:], re.IGNORECASE):
         return False  # "no shared accounts" is a statement of its own
+    if _LEAVES_SOME_OUT_RE.search(rest):
+        return True
     return any(
         pat.match(rest, pos) is not None for pat in (_CONDITIONAL_START_RE, _PLANNED_RE, _ABSENT_RE)
     )
@@ -1666,7 +1753,7 @@ def _refusal_only_explains(text: str, waived: set[str]) -> bool:
         return False
     for clause in re.split(r"[,;.:()]|\s[-–—]\s|\b(?:but|because|since|as)\b", text):
         named = set(concepts(clause))
-        if named and not named <= waived and _classify_absent_text(clause) is None:
+        if not named <= waived:
             return False
     return True
 
@@ -2418,17 +2505,28 @@ def _resolve_rows(
 
     # Control codes next to control names: the name counts, the code is another way to say it.
     code_names: dict[str, str] = {}
+    all_codes: list[str] = []
     waived_items: dict[int, list[str]] = {}
     if "control_code" in col_map:
         for row_num, row, _ in kept_rows:
             codes = _split_list((_cell(row, "control_code") or ("", ""))[0])
-            names = _split_list((_cell(row, "waives") or ("", ""))[0])
+            name_cell = (_cell(row, "waives") or ("", ""))[0]
+            names = _split_list(name_cell)
+            if len(codes) == 1 and names:
+                names = [" ".join(name_cell.split())]  # one code, so a comma is part of the name
+            all_codes.extend(c for c in codes if c not in all_codes and re.search(r"[^\W\d_]", c))
             if reg_resolver is not None and codes and all(
                 normalize_name(c) in reg_resolver.ctrl_by_norm_id for c in codes
             ):
                 waived_items[row_num] = codes
             elif not names:
                 waived_items[row_num] = codes
+            elif codes and len(codes) != 1 and len(codes) != len(names):
+                waived_items[row_num] = codes
+                notes.append(
+                    f"row {row_num}: {len(codes)} control codes but {len(names)} names; read the codes "
+                    f"({', '.join(codes)}) and not the names"
+                )
             elif len(codes) == len(names):
                 for pos, (code, name) in enumerate(zip(codes, names)):
                     first = code_names.setdefault(normalize_name(code), name)
@@ -2441,6 +2539,30 @@ def _resolve_rows(
                 waived_items[row_num] = names
         for row_num, items in waived_items.items():
             waived_items[row_num] = [code_names.get(normalize_name(i), i) for i in items]
+
+    def _by_code(item: str, row_num: int, one_only: bool) -> list[str]:
+        """Read 'See AC-17' as the control with that code."""
+        if _is_control_name(item) or normalize_name(item) in code_names or item in all_codes:
+            return [item]
+        if _classify_absent_text(item) is not None:
+            return [item]
+        found = [
+            c
+            for c in all_codes
+            if re.search(rf"(?<![\w-]){re.escape(c)}(?![\w(-])", item, re.IGNORECASE)
+        ]
+        if not found or (one_only and len(found) > 1):
+            return [item]
+        targets = [code_names.get(normalize_name(c), c) for c in found]
+        covered = {c for name in targets for c in concepts(name)}
+        rest = set(concepts(item)) - covered
+        notes.append(
+            f"row {row_num}: read {item!r} as {', '.join(targets)} (from {', '.join(found)}); "
+            f"check that this control is really in place there"
+        )
+        if rest and one_only:
+            return [item]
+        return [*targets, item] if rest else targets
 
     def _is_control_name(text: str) -> bool:
         if reg_resolver is None:
@@ -2671,7 +2793,12 @@ def _resolve_rows(
                 waived_concepts |= set(concepts(waives_cell[0]))
             status_cell = _cell(row, "compensation_status")
             comp_state = " ".join(status_cell[0].split()) if status_cell is not None else ""
-            comp_missing = comp_state.casefold().rstrip(".") not in _COMP_IN_PLACE
+            comp_missing = status_cell is not None and not _says_in_place(comp_state, today)
+            if status_cell is not None and not comp_state and c_pieces:
+                notes.append(
+                    f"row {row_num}: column {status_cell[1]!r} is empty; "
+                    f"the compensating control is taken as in place"
+                )
             comp_parts: list[str | dict[str, list[str]]] = []
 
             for piece in c_pieces:
@@ -2689,6 +2816,8 @@ def _resolve_rows(
 
                 sub_pieces, is_or_group = _split_comp_piece(piece)
                 sub_pieces = _join_qualifiers(sub_pieces, ",", _is_control_name)
+                if all_codes:
+                    sub_pieces = [x for i in sub_pieces for x in _by_code(i, row_num, is_or_group)]
                 group_parts: list[str | dict[str, list[str]]] = []
                 for item in sub_pieces:
                     sub_refusal, sub_extra, sub_concepts = _check_comp_refusal(item)
@@ -3208,6 +3337,7 @@ def parse_csv_text(
         raise CsvImportError([f"invalid date order {date_order!r}: expected 'dmy' or 'mdy'"])
 
     ref_today = today or date.today()
+    _TODAY.set(ref_today)
     problems: list[str] = []
     notes: list[str] = list(initial_notes or [])
 
