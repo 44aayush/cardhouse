@@ -85,6 +85,19 @@ exceptions:
     expires: 2027-02-10
 ```
 
+**Exceptions for one account.** An exception covers every account on the systems it names, unless you say otherwise. Suppose the vendor account has no MFA because it comes in over the VPN, and the batch account skips the VPN because it must use MFA. Nothing is lost: each account still has one of the two. Tell cardhouse so, or it will report a loss that is not there:
+
+```yaml
+assets:
+  - {id: payroll-db, accounts: [vendor, batch]}   # the accounts exceptions may name
+exceptions:
+  - id: EX-114
+    accounts: [vendor]                            # leave out for every account
+    # and the other fields as above
+```
+
+Each named account then gets its own line in the report. An account that the system does not list is an error, because a spelling mistake would make two exceptions look unrelated and hide a real loss.
+
 The [design document](docs/design.md) describes every field. The [demo register](src/cardhouse/examples/council.yaml) is a complete example.
 
 ```sh
@@ -92,18 +105,37 @@ uv run cardhouse check register.yaml                          # everything, as o
 uv run cardhouse propose register.yaml --add new.yaml         # before signing a new exception
 uv run cardhouse diff old.yaml new.yaml                       # what did this change do?
 uv run cardhouse explain EX-101 register.yaml                 # one exception, control or objective
-uv run cardhouse import-csv exceptions.csv -o exceptions.yaml # start from a spreadsheet
+uv run cardhouse import-csv exceptions.csv -o register.yaml   # start from a spreadsheet
 ```
 
 `check`, `propose` and `diff` write text, Markdown or JSON; `check` also writes HTML. They exit with 0 when nothing is broken, 1 when something is and 2 when the input is wrong, so they fit in a pipeline. `check` prints future losses and other warnings but does not fail on them unless you add `--fail-on warning`. [examples/github-workflow.yml](examples/github-workflow.yml) checks every pull request that changes a register kept in git, and shows the result on its summary page.
 
-If your exceptions are in a spreadsheet, `import-csv` converts them. You still have to write down the controls and what each protection needs. That is the real work, and an hour spent on your ten most important systems is a good start.
+## Start from a spreadsheet
+
+You do not have to describe everything by hand first. Save your exception list as CSV and run:
+
+```sh
+uv run cardhouse import-csv exceptions.csv -o register.yaml
+uv run cardhouse check register.yaml
+```
+
+It needs a column for the control that is set aside, one for the system and one for the approval date. Columns for the compensating control, account, owner, expiry and status are used when they are there. The usual column names are recognised, and `--map field=Column` handles the others (`--map field=-` leaves a column out).
+
+- **Names are fine**, IDs are not needed. "MFA", "2FA" and "Multi-factor authentication" become one control, and so do other common controls. Whatever it had to interpret is listed, so read that list.
+- **The usual date formats are fine**, such as 25/02/2026, 2/25/2026, 25-Feb-26 and 2026-02-25. Whether the day or the month comes first is worked out from the whole file. If the file does not settle it, cardhouse asks for `--dates dmy` or `--dates mdy` and does not guess.
+- **The draft is a complete register**: the systems, the controls, and one protection for each control that was set aside, saying that this control or its agreed substitute must be there. That is enough to find exceptions that undo each other.
+
+The draft assumes that every control in the spreadsheet really works, unless the text says that it is missing or planned. Correct what does not, then add the protections that need several controls at once, starting with your most important systems. A spreadsheet cannot tell cardhouse about those.
+
+Once you have a register, `import-csv more.csv --register register.yaml -o more.yaml` matches new rows to the names already in it, and rejects names it does not know.
 
 ## What it cannot do
 
 - It believes the register. If the file says a control is in force, cardhouse takes that as true. Give controls `verified` and `verify_every_days` to be told when that belief is getting old.
 - It does not judge whether a safeguard is *good enough* for the risk, only whether it is there.
 - It cannot see gaps nobody wrote down.
+- It takes each account name as a separate account. If "admins" includes "vendor", name both in the exception. If a control cannot really be switched off for one account only, leave `accounts` out.
+- When a safeguard is on another system (`C-WAF@gateway`), it must hold for every account there, because the register does not say which account is used to get through.
 - Protections are yes or no. There are no scores or probabilities.
 
 ## How it works

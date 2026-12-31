@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date
 import html
 import json
@@ -11,9 +11,29 @@ import re
 import textwrap
 from typing import Any
 
-from cardhouse.engine import VERDICT_ORDER, Blame, ExcVerdict, Load, ObjVerdict, Pair, Reason, State
+from cardhouse.engine import (
+    VERDICT_ORDER,
+    Blame,
+    ExcVerdict,
+    Load,
+    ObjVerdict,
+    Pair,
+    Reason,
+    State,
+    is_open,
+    objective_verdicts,
+)
 from cardhouse.findings import Analysis, Finding, format_reason
-from cardhouse.model import Exc, Expr, Ref, Register, refs, render
+from cardhouse.model import (
+    Exc,
+    Expr,
+    Ref,
+    Register,
+    align,
+    refs,
+    render,
+    stands_for_other_accounts,
+)
 from cardhouse.timeline import Change, Comparison, given_up_by
 
 VERDICT_WORDS: dict[str, str] = {
@@ -29,6 +49,63 @@ OBJ_VERDICT_WORDS: dict[str, str] = {
     "leaning": "leans on exceptions",
     "lost": "lost",
 }
+
+_ACCOUNTS_HINT = (
+    "Exceptions are read as covering every account on a system. "
+    "If these are about different accounts, name them with accounts: and check again."
+)
+
+
+def _account_for_asset(register: Register, asset_id: str) -> str | None:
+    asset = register.assets.get(asset_id)
+    if asset is not None and asset.parent is not None:
+        return asset_id.split("@", 1)[0]
+    return None
+
+
+def _has_joint_accountless_loss(analysis: Analysis, register: Register) -> bool:
+    for f in analysis.findings:
+        if f.code != "CH001":
+            continue
+        b = analysis.blames[(f.detail["objective"], f.detail["asset"])]
+        if not b.joint:
+            continue
+        for grp in b.breaking:
+            if sum(1 for eid in grp if not register.exceptions[eid].accounts) >= 2:
+                return True
+    return False
+
+
+def _has_circular_accountless(analysis: Analysis, register: Register) -> bool:
+    for f in analysis.findings:
+        if f.code != "CH002":
+            continue
+        members = f.detail["members"]
+        if sum(1 for eid in members if not register.exceptions[eid].accounts) >= 2:
+            return True
+    return False
+
+
+def _unexplained_has_accountless_circle(
+    analysis: Analysis,
+    register: Register,
+    explained_in_lost: set[tuple[str, str]],
+) -> bool:
+    for f in analysis.findings:
+        if f.code == "CH002" and f.detail["in_circle"]:
+            members = f.detail["members"]
+            if (
+                len(members) >= 2
+                and sum(1 for eid in members if not register.exceptions[eid].accounts) >= 2
+                and any(
+                    (m, a) not in explained_in_lost
+                    for m in members
+                    for a, v in analysis.exception_verdicts[m].by_asset.items()
+                    if v == "circular"
+                )
+            ):
+                return True
+    return False
 
 _ANSI_RE = re.compile(
     r"(?:\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|\x9b[0-9;?]*[ -/]*[@-~])"
@@ -144,9 +221,29 @@ def _obj_label(register: Register, obj_id: str, clean: Callable[[str], str]) -> 
     return _fmt_label(obj.title if obj else "", obj_id, clean)
 
 
-def _asset_label(register: Register, asset_id: str, clean: Callable[[str], str]) -> str:
+def _asset_label(
+    register: Register,
+    asset_id: str,
+    clean: Callable[[str], str],
+    places: Sequence[str] = (),
+) -> str:
+    """Name an asset. places: where the exception or objective at hand applies."""
     asset = register.assets.get(asset_id)
-    return _fmt_label(asset.title if asset else "", asset_id, clean)
+    title = asset.title if asset else ""
+    if places and stands_for_other_accounts(register, places, asset_id):
+        title = f"{title or asset_id}, all other accounts"
+    return _fmt_label(title, asset_id, clean)
+
+
+def _pair_name(register: Register, pair: Pair, asset_id: str, clean: Callable[[str], str]) -> str:
+    """Short name of a control: C-MFA here, C-WAF@gateway elsewhere, in words for one account."""
+    ctrl_id, place = pair
+    if place == asset_id:
+        return clean(ctrl_id)
+    asset = register.assets.get(place)
+    if asset is not None and asset.parent is not None:
+        return f"{clean(ctrl_id)} on {clean(asset.title)}"
+    return f"{clean(ctrl_id)}@{clean(place)}"
 
 
 def _ctrl_label(register: Register, ctrl_id: str, clean: Callable[[str], str]) -> str:
@@ -335,7 +432,7 @@ def _coming_up_items(
         ch007_first.add((obj_id, asset_id, dt))
         events_str = "; ".join(clean(e) for e in f.detail["events"])
         obj_str = _obj_label(register, obj_id, clean)
-        asset_str = _asset_label(register, asset_id, clean)
+        asset_str = _asset_label(register, asset_id, clean, register.objectives[obj_id].assets)
         given_up = f.detail.get("given_up_by", ())
         if given_up:
             who = ", ".join(_exc_label(register, eid, clean) for eid in given_up)
@@ -369,7 +466,7 @@ def _coming_up_items(
                 bv == "leaning" and av == "lost"
             ):
                 obj_str = _obj_label(register, obj_id, clean)
-                asset_str = _asset_label(register, asset_id, clean)
+                asset_str = _asset_label(register, asset_id, clean, register.objectives[obj_id].assets)
                 txt = (
                     f"{ch.date.isoformat()}: {obj_str} on {asset_str} changes from "
                     f"{OBJ_VERDICT_WORDS[bv]} to {OBJ_VERDICT_WORDS[av]} ({events_str})."
@@ -379,7 +476,7 @@ def _coming_up_items(
         for exc_id, asset_id, bv, av in ch.exception_changes:
             if bv != "none" and av != "none" and VERDICT_ORDER[av] < VERDICT_ORDER[bv]:
                 exc_str = _exc_label(register, exc_id, clean)
-                asset_str = _asset_label(register, asset_id, clean)
+                asset_str = _asset_label(register, asset_id, clean, register.exceptions[exc_id].scope)
                 txt = (
                     f"{ch.date.isoformat()}: {exc_str} on {asset_str} worsens from "
                     f"{VERDICT_WORDS[bv]} to {VERDICT_WORDS[av]} ({events_str})."
@@ -387,7 +484,7 @@ def _coming_up_items(
                 items.append((ch.date, 2, f"{exc_id}@{asset_id}", txt))
             elif bv == "none" and av in ("void", "circular"):
                 exc_str = _exc_label(register, exc_id, clean)
-                asset_str = _asset_label(register, asset_id, clean)
+                asset_str = _asset_label(register, asset_id, clean, register.exceptions[exc_id].scope)
                 txt = (
                     f"{ch.date.isoformat()}: {exc_str} on {asset_str} starts with "
                     f"{VERDICT_WORDS[av]} ({events_str})."
@@ -447,22 +544,17 @@ def _leaning_lines(
         certain: bool = f.detail["certain"]
 
         standing_str = ", ".join(
-            clean(p[0]) if p[1] == asset_id else f"{clean(p[0])}@{clean(p[1])}"
-            for p in standing
+            _pair_name(register, p, asset_id, clean) for p in standing
         )
         obj_str = _obj_label(register, obj_id, clean)
-        asset_str = _asset_label(register, asset_id, clean)
+        asset_str = _asset_label(register, asset_id, clean, register.objectives[obj_id].assets)
         msg = f"{obj_str} on {asset_str}: still holds, but only through {standing_str}."
 
         if double_counted:
             offers_map = _leaning_offers_by_pair(analysis.state, register, obj_id, asset_id)
             dc_sentences: list[str] = []
             for dc_pair in double_counted:
-                dc_name = (
-                    clean(dc_pair[0])
-                    if dc_pair[1] == asset_id
-                    else f"{clean(dc_pair[0])}@{clean(dc_pair[1])}"
-                )
+                dc_name = _pair_name(register, dc_pair, asset_id, clean)
                 verb = "is counted twice" if certain else "may be counted twice"
                 offer_list = [
                     f"{clean(eid)} also offers it in place of {clean(w_name)}"
@@ -646,7 +738,7 @@ def _housekeeping_lines(
             )
         elif f.code == "CH009":
             obj_str = _obj_label(register, f.detail["objective"], clean)
-            asset_str = _asset_label(register, f.detail["asset"], clean)
+            asset_str = _asset_label(register, f.detail["asset"], clean, register.objectives[f.detail["objective"]].assets)
             given_up = f.detail["given_up_by"]
             who = ", ".join(_exc_label(register, eid, clean) for eid in given_up)
             line = (
@@ -692,7 +784,7 @@ def _unexplained_void_or_circular(
             rs = ev.reasons.get(asset_id, ())
             why = "; ".join(clean(format_reason(register, r)) for r in rs)
             exc_str = _exc_label(register, eid, clean)
-            asset_str = _asset_label(register, asset_id, clean)
+            asset_str = _asset_label(register, asset_id, clean, register.exceptions[eid].scope)
             if asset_v == "circular":
                 lines.append(
                     f"{exc_str} on {asset_str} (circular): {why}."
@@ -735,6 +827,10 @@ def render_text(analysis: Analysis, register: Register) -> str:
     out.append(f"As of {analysis.as_of.isoformat()} (looking ahead {analysis.horizon_days} days).")
 
     explained_in_lost: set[tuple[str, str]] = set()
+    hint_printed = False
+    joint_hint = _has_joint_accountless_loss(analysis, register)
+    circ_hint = _has_circular_accountless(analysis, register)
+    lost_showed_accountless_circle = False
     ch001 = [f for f in analysis.findings if f.code == "CH001"]
     if ch001:
         out.append("")
@@ -745,7 +841,7 @@ def render_text(analysis: Analysis, register: Register) -> str:
             obj = register.objectives[obj_id]
             refs_part = f"; refs: {', '.join(clean(r) for r in obj.refs)}" if obj.refs else ""
             header = (
-                f"- {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)} "
+                f"- {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean, register.objectives[obj_id].assets)} "
                 f"[severity: {clean(obj.severity)}{refs_part}]"
             )
             out.append(_wrap_line(header, indent="", subsequent_indent="  "))
@@ -776,6 +872,8 @@ def render_text(analysis: Analysis, register: Register) -> str:
                 involved_set = set(_involved_exceptions(b.breaking))
                 for circle in analysis.circles:
                     if len(circle) >= 2 and set(circle) <= involved_set:
+                        if sum(1 for m in circle if not register.exceptions[m].accounts) >= 2:
+                            lost_showed_accountless_circle = True
                         if len(circle) == 2:
                             vouch = (
                                 f"They vouch for each other: {clean(circle[0])} relies on what "
@@ -797,6 +895,10 @@ def render_text(analysis: Analysis, register: Register) -> str:
                             subsequent_indent="  ",
                         )
                     )
+        if joint_hint or (circ_hint and lost_showed_accountless_circle):
+            out.append("")
+            out.append(_wrap_line(_ACCOUNTS_HINT, indent="", subsequent_indent=""))
+            hint_printed = True
 
     unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
     if unexplained:
@@ -804,6 +906,14 @@ def render_text(analysis: Analysis, register: Register) -> str:
         out.append("Exceptions whose safeguard is not really there")
         for line in unexplained:
             out.append(_wrap_line(line, indent="- ", subsequent_indent="  "))
+        if (
+            not hint_printed
+            and circ_hint
+            and _unexplained_has_accountless_circle(analysis, register, explained_in_lost)
+        ):
+            out.append("")
+            out.append(_wrap_line(_ACCOUNTS_HINT, indent="", subsequent_indent=""))
+            hint_printed = True
 
     ch004 = [f for f in analysis.findings if f.code == "CH004"]
     if ch004:
@@ -863,6 +973,10 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
     out.append(f"As of {analysis.as_of.isoformat()} (horizon: {analysis.horizon_days} days).")
 
     explained_in_lost: set[tuple[str, str]] = set()
+    hint_printed = False
+    joint_hint = _has_joint_accountless_loss(analysis, register)
+    circ_hint = _has_circular_accountless(analysis, register)
+    lost_showed_accountless_circle = False
     ch001 = [f for f in analysis.findings if f.code == "CH001"]
     if ch001:
         out.extend(["", "## Lost"])
@@ -872,7 +986,7 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
             obj = register.objectives[obj_id]
             refs_part = f" | refs: {', '.join(clean(r) for r in obj.refs)}" if obj.refs else ""
             out.append(
-                f"### {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)}"
+                f"### {_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean, register.objectives[obj_id].assets)}"
             )
             out.append(f"- Severity: {clean(obj.severity)}{refs_part}")
             b = analysis.blames[(obj_id, asset_id)]
@@ -894,6 +1008,8 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
                 involved_set = set(_involved_exceptions(b.breaking))
                 for circle in analysis.circles:
                     if len(circle) >= 2 and set(circle) <= involved_set:
+                        if sum(1 for m in circle if not register.exceptions[m].accounts) >= 2:
+                            lost_showed_accountless_circle = True
                         if len(circle) == 2:
                             out.append(
                                 f"- They vouch for each other: {clean(circle[0])} relies on what "
@@ -907,12 +1023,22 @@ def render_markdown(analysis: Analysis, register: Register) -> str:
                     out.append(f"- {rep}")
                 if b.truncated:
                     out.append("- More combinations exist beyond the search limit.")
+        if joint_hint or (circ_hint and lost_showed_accountless_circle):
+            out.extend(["", _ACCOUNTS_HINT])
+            hint_printed = True
 
     unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
     if unexplained:
         out.extend(["", "## Exceptions whose safeguard is not really there"])
         for line in unexplained:
             out.append(f"- {line}")
+        if (
+            not hint_printed
+            and circ_hint
+            and _unexplained_has_accountless_circle(analysis, register, explained_in_lost)
+        ):
+            out.extend(["", _ACCOUNTS_HINT])
+            hint_printed = True
 
     ch004 = [f for f in analysis.findings if f.code == "CH004"]
     if ch004:
@@ -1061,6 +1187,10 @@ def render_html(analysis: Analysis, register: Register) -> str:
     parts.append("</header>")
 
     explained_in_lost: set[tuple[str, str]] = set()
+    hint_printed = False
+    joint_hint = _has_joint_accountless_loss(analysis, register)
+    circ_hint = _has_circular_accountless(analysis, register)
+    lost_showed_accountless_circle = False
     ch001 = [f for f in analysis.findings if f.code == "CH001"]
     if ch001:
         parts.append("<section><h2>Lost</h2>")
@@ -1075,7 +1205,7 @@ def render_html(analysis: Analysis, register: Register) -> str:
             )
             parts.append('<article class="lost-block">')
             parts.append(
-                f'<h3>{_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean)} '
+                f'<h3>{_obj_label(register, obj_id, clean)} on {_asset_label(register, asset_id, clean, register.objectives[obj_id].assets)} '
                 f'<span class="badge badge-err">{status_word}</span></h3>'
             )
             parts.append(f'<p class="meta">Severity: {clean(obj.severity)}{refs_html}</p>')
@@ -1137,6 +1267,8 @@ def render_html(analysis: Analysis, register: Register) -> str:
                 involved_set = set(_involved_exceptions(b.breaking))
                 for circle in analysis.circles:
                     if len(circle) >= 2 and set(circle) <= involved_set:
+                        if sum(1 for m in circle if not register.exceptions[m].accounts) >= 2:
+                            lost_showed_accountless_circle = True
                         if len(circle) == 2:
                             parts.append(
                                 f"<p>They vouch for each other: {clean(circle[0])} relies on what "
@@ -1152,6 +1284,9 @@ def render_html(analysis: Analysis, register: Register) -> str:
                 if b.truncated:
                     parts.append("<p>More combinations exist beyond the search limit.</p>")
             parts.append("</article>")
+        if joint_hint or (circ_hint and lost_showed_accountless_circle):
+            parts.append(f"<p>{clean(_ACCOUNTS_HINT)}</p>")
+            hint_printed = True
         parts.append("</section>")
 
     unexplained = _unexplained_void_or_circular(analysis, register, explained_in_lost, clean)
@@ -1159,7 +1294,15 @@ def render_html(analysis: Analysis, register: Register) -> str:
         parts.append("<section><h2>Exceptions whose safeguard is not really there</h2><ul>")
         for line in unexplained:
             parts.append(f"<li>{line}</li>")
-        parts.append("</ul></section>")
+        parts.append("</ul>")
+        if (
+            not hint_printed
+            and circ_hint
+            and _unexplained_has_accountless_circle(analysis, register, explained_in_lost)
+        ):
+            parts.append(f"<p>{clean(_ACCOUNTS_HINT)}</p>")
+            hint_printed = True
+        parts.append("</section>")
 
     ch004 = [f for f in analysis.findings if f.code == "CH004"]
     if ch004:
@@ -1306,6 +1449,10 @@ def render_json(analysis: Analysis, register: Register) -> str:
                 "objective": ov.objective,
                 "title": obj.title,
                 "asset": ov.asset,
+                "account": _account_for_asset(register, ov.asset),
+                "other_accounts": stands_for_other_accounts(
+                    register, obj.assets, ov.asset
+                ),
                 "asset_title": register.assets[ov.asset].title,
                 "severity": obj.severity,
                 "refs": list(obj.refs),
@@ -1325,6 +1472,7 @@ def render_json(analysis: Analysis, register: Register) -> str:
                 "title": exc.title,
                 "waives": list(exc.waives),
                 "scope": list(exc.scope),
+                "accounts": list(exc.accounts),
                 "owner": exc.owner,
                 "approver": exc.approver,
                 "approved": exc.approved.isoformat(),
@@ -1402,6 +1550,10 @@ def render_json(analysis: Analysis, register: Register) -> str:
         "load": load_out,
         "timeline": timeline_out,
         "findings": findings_out,
+        "accounts_hint": (
+            _has_joint_accountless_loss(analysis, register)
+            or _has_circular_accountless(analysis, register)
+        ),
     }
     return _dump_json(payload)
 
@@ -1415,6 +1567,7 @@ def render_comparison(
     fmt: str,
 ) -> str:
     """Render a propose/diff comparison in text, markdown, or json."""
+    before, after = align(before, after)
     relost_map = {(oid, aid): dt for oid, aid, dt in comparison.fixed_lost_again}
     if fmt == "json":
         payload = {
@@ -1427,6 +1580,10 @@ def render_comparison(
                     "objective": obj_id,
                     "title": after.objectives[obj_id].title,
                     "asset": asset_id,
+                    "account": _account_for_asset(after, asset_id),
+                    "other_accounts": stands_for_other_accounts(
+                        after, after.objectives[obj_id].assets, asset_id
+                    ),
                     "asset_title": after.assets[asset_id].title,
                     "date": dt.isoformat(),
                     "breaking": [list(b) for b in breaking],
@@ -1438,6 +1595,10 @@ def render_comparison(
                 {
                     "exception": exc_id,
                     "asset": asset_id,
+                    "account": _account_for_asset(after, asset_id),
+                    "other_accounts": stands_for_other_accounts(
+                        after, after.exceptions[exc_id].scope, asset_id
+                    ),
                     "asset_title": after.assets[asset_id].title,
                     "title": after.exceptions[exc_id].title,
                     "owner": after.exceptions[exc_id].owner,
@@ -1489,6 +1650,10 @@ def render_comparison(
                     "objective": obj_id,
                     "title": before.objectives[obj_id].title,
                     "asset": asset_id,
+                    "account": _account_for_asset(before, asset_id),
+                    "other_accounts": stands_for_other_accounts(
+                        before, before.objectives[obj_id].assets, asset_id
+                    ),
                     "asset_title": before.assets[asset_id].title,
                     "lost_again": (
                         relost_map[(obj_id, asset_id)].isoformat()
@@ -1503,6 +1668,10 @@ def render_comparison(
                     "objective": obj_id,
                     "title": before.objectives[obj_id].title,
                     "asset": asset_id,
+                    "account": _account_for_asset(before, asset_id),
+                    "other_accounts": stands_for_other_accounts(
+                        before, before.objectives[obj_id].assets, asset_id
+                    ),
                     "asset_title": before.assets[asset_id].title,
                 }
                 for obj_id, asset_id in comparison.dropped
@@ -1545,7 +1714,7 @@ def render_comparison(
         out.append("## Newly lost protections" if is_md else "Newly lost protections")
         for obj_id, asset_id, dt, breaking in comparison.lost:
             obj_str = _obj_label(after, obj_id, clean)
-            asset_str = _asset_label(after, asset_id, clean)
+            asset_str = _asset_label(after, asset_id, clean, after.objectives[obj_id].assets)
             sev = clean(after.objectives[obj_id].severity)
             given_up = given_up_by(after, breaking, dt)
             if given_up:
@@ -1587,11 +1756,14 @@ def render_comparison(
         for exc_id, asset_id, bv, av, dt in comparison.worse:
             exc = after.exceptions[exc_id]
             owner = clean(exc.owner) if exc.owner else "unassigned"
-            asset_str = _asset_label(after, asset_id, clean)
+            asset_str = _asset_label(after, asset_id, clean, exc.scope)
             if bv == "none":
+                old = before.exceptions.get(exc_id)
+                was_open = old is not None and is_open(old, dt, as_of)
+                why = "did not cover this before" if was_open else "was not open before"
                 line = (
                     f"{_exc_label(after, exc_id, clean)} on {asset_str} (owner: {owner}): "
-                    f"becomes {VERDICT_WORDS[av]} on {dt.isoformat()} (was not open before)."
+                    f"becomes {VERDICT_WORDS[av]} on {dt.isoformat()} ({why})."
                 )
             else:
                 line = (
@@ -1644,7 +1816,8 @@ def render_comparison(
         for exc_id, ctrl_id, asset_id in comparison.narrowed:
             _emit(
                 f"{_exc_label(after, exc_id, clean)} no longer covers "
-                f"{_ctrl_label(before, ctrl_id, clean)} on {_asset_label(before, asset_id, clean)}."
+                f"{_ctrl_label(before, ctrl_id, clean)} on "
+                f"{_asset_label(before, asset_id, clean, before.exceptions[exc_id].scope)}."
             )
 
     if comparison.dropped:
@@ -1652,7 +1825,7 @@ def render_comparison(
         out.append("## Dropped protections" if is_md else "Dropped protections")
         for obj_id, asset_id in comparison.dropped:
             obj_str = _obj_label(before, obj_id, clean)
-            asset_str = _asset_label(before, asset_id, clean)
+            asset_str = _asset_label(before, asset_id, clean, before.objectives[obj_id].assets)
             _emit(f"{obj_str} no longer covers {asset_str}.")
 
     if comparison.redefined:
@@ -1667,17 +1840,28 @@ def render_comparison(
     if comparison.fixed:
         out.append("")
         out.append("## Restored protections" if is_md else "Restored protections")
+        still_lost = {
+            (ov.objective, ov.asset)
+            for ov in objective_verdicts(State(after, as_of))
+            if ov.verdict == "lost"
+        }
         for obj_id, asset_id in comparison.fixed:
             obj_str = _obj_label(before, obj_id, clean)
-            asset_str = _asset_label(before, asset_id, clean)
+            asset_str = _asset_label(before, asset_id, clean, before.objectives[obj_id].assets)
+            still = [
+                clean(_account_for_asset(after, p) or "")
+                for o, p in sorted(still_lost)
+                if o == obj_id and after.assets[p].parent == asset_id
+            ]
+            rest = f" It is still lost for account {', '.join(still)}." if still else ""
             relost_dt = relost_map.get((obj_id, asset_id))
             if relost_dt is not None:
                 _emit(
                     f"{obj_str} on {asset_str} holds again as of {as_of.isoformat()}, "
-                    f"but will be lost again on {relost_dt.isoformat()}."
+                    f"but will be lost again on {relost_dt.isoformat()}.{rest}"
                 )
             else:
-                _emit(f"{obj_str} on {asset_str} holds again as of {as_of.isoformat()}.")
+                _emit(f"{obj_str} on {asset_str} holds again as of {as_of.isoformat()}.{rest}")
 
     return "\n".join(_guard_line_no_workflow(line) for line in out) + "\n"
 
@@ -1784,6 +1968,11 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
         scope_str = ", ".join(_asset_label(register, a, clean) for a in exc.scope)
         add_line(f"Sets aside: {waives_str}", subsequent_indent="  ")
         add_line(f"Scope: {scope_str}", subsequent_indent="  ")
+        if exc.accounts:
+            add_line(
+                f"Accounts: {', '.join(clean(a) for a in exc.accounts)}",
+                subsequent_indent="  ",
+            )
         if exc.compensated_by is None:
             add_line("Safeguard: none (risk accepted openly)", subsequent_indent="  ")
         else:
@@ -1802,7 +1991,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
             out.append("Chain of reliance:")
             for asset_id, av in ev.by_asset.items():
                 add_line(
-                    f"{_asset_label(register, asset_id, clean)}: {VERDICT_WORDS[av]}",
+                    f"{_asset_label(register, asset_id, clean, exc.scope)}: {VERDICT_WORDS[av]}",
                     indent="- ",
                     subsequent_indent="  ",
                 )
@@ -1865,7 +2054,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
                 add_line(f"Exception {_exc_label(register, deid, clean)}", indent="- ")
             for doid, daid in dep_objs:
                 add_line(
-                    f"Protection {_obj_label(register, doid, clean)} on {_asset_label(register, daid, clean)}",
+                    f"Protection {_obj_label(register, doid, clean)} on {_asset_label(register, daid, clean, register.objectives[doid].assets)}",
                     indent="- ",
                 )
 
@@ -1888,7 +2077,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
             av_w = "closed or expired" if av == "none" else VERDICT_WORDS[av]
             ev_text = "; ".join(clean(e) for e in events)
             add_line(
-                f"{dt.isoformat()}: {_asset_label(register, aid, clean)} changes from {bv_w} to {av_w} ({ev_text}).",
+                f"{dt.isoformat()}: {_asset_label(register, aid, clean, exc.scope)} changes from {bv_w} to {av_w} ({ev_text}).",
                 indent="- ",
             )
 
@@ -1974,7 +2163,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
         for ov in analysis.objective_verdicts:
             if ov.objective != obj.id:
                 continue
-            asset_str = _asset_label(register, ov.asset, clean)
+            asset_str = _asset_label(register, ov.asset, clean, obj.assets)
             add_line(f"{asset_str}: {OBJ_VERDICT_WORDS[ov.verdict]}", indent="- ")
             b = analysis.blames.get((ov.objective, ov.asset))
             if b is not None:
@@ -2026,7 +2215,7 @@ def render_explain(analysis: Analysis, register: Register, target_id: str) -> st
             dt, aid, bv, av, events = first_obj_change
             ev_text = "; ".join(clean(e) for e in events)
             add_line(
-                f"{dt.isoformat()}: {_asset_label(register, aid, clean)} changes from "
+                f"{dt.isoformat()}: {_asset_label(register, aid, clean, obj.assets)} changes from "
                 f"{OBJ_VERDICT_WORDS[bv]} to {OBJ_VERDICT_WORDS[av]} ({ev_text}).",
                 indent="- ",
             )
