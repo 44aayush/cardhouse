@@ -86,7 +86,9 @@ def test_council_text_markdown_html_json_and_explain():
         "load",
         "timeline",
         "findings",
+        "accounts_hint",
     ]
+    assert data["accounts_hint"] is True
     assert data["version"] == 1
     assert data["as_of"] == "2026-12-28"
     assert data["horizon_days"] == 365
@@ -372,7 +374,7 @@ def test_report_no_objectives_needs_fix_lapsed_html_and_comparison():
     cmp_json = json.loads(render_comparison(cmp, before, after, date(2026, 3, 1), 30, "json"))
     assert cmp_json["worse"][0]["asset"] == "a1"
     assert cmp_json["worse"][0]["before"] == "none"
-    assert cmp_json["dropped"] == [{"objective": "O1", "title": "", "asset": "a2", "asset_title": ""}]
+    assert cmp_json["dropped"] == [{"objective": "O1", "title": "", "asset": "a2", "account": None, "other_accounts": False, "asset_title": ""}]
     assert cmp_json["redefined"] == ["O1"]
 
 

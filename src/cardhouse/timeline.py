@@ -14,7 +14,7 @@ from cardhouse.engine import (
     blame,
     is_open,
 )
-from cardhouse.model import Register
+from cardhouse.model import Register, align
 
 
 @dataclass(frozen=True)
@@ -183,6 +183,7 @@ def compare(
     assume_lapse: bool = False,
 ) -> Comparison:
     """Compare before and after registers across as_of, horizon events, and post-horizon approvals."""
+    before, after = align(before, after)
     end = _clamp_end(as_of, horizon_days)
     # A new exception is judged over its whole life, not only up to the horizon.
     for exc in after.exceptions.values():
@@ -339,22 +340,30 @@ def compare(
                     break
 
     dropped_list: list[tuple[str, str]] = []
+    dropped_set: set[tuple[str, str]] = set()
     for obj in before.objectives.values():
         after_obj = after.objectives.get(obj.id)
         after_obj_assets = set(after_obj.assets) if after_obj is not None else set()
         for asset_id in obj.assets:
             if asset_id in after.assets and asset_id not in after_obj_assets:
+                parent = before.assets[asset_id].parent
+                if parent is not None and (obj.id, parent) in dropped_set:
+                    continue
                 dropped_list.append((obj.id, asset_id))
+                dropped_set.add((obj.id, asset_id))
 
     redefined_list: list[str] = []
     # Adding or removing an asset is not a change of every control that applies everywhere.
     common_assets = before.assets.keys() & after.assets.keys()
+    b_raw = before.raw
+    a_raw = after.raw
     for obj_id, b_obj in before.objectives.items():
         a_obj = after.objectives.get(obj_id)
-        if a_obj is not None and (
-            b_obj.requires != a_obj.requires or b_obj.severity != a_obj.severity
-        ):
-            redefined_list.append(obj_id)
+        if a_obj is not None:
+            b_raw_obj = b_raw.objectives.get(obj_id, b_obj)
+            a_raw_obj = a_raw.objectives.get(obj_id, a_obj)
+            if b_raw_obj.requires != a_raw_obj.requires or b_obj.severity != a_obj.severity:
+                redefined_list.append(obj_id)
     for ctrl_id, b_ctrl in before.controls.items():
         a_ctrl = after.controls.get(ctrl_id)
         if a_ctrl is not None and (
@@ -380,7 +389,11 @@ def compare(
     )
     assets_with_obj = {a for obj in before.objectives.values() for a in obj.assets}
     removed_assets_list = tuple(
-        aid for aid in before.assets if aid in assets_with_obj and aid not in after.assets
+        aid
+        for aid in before.assets
+        if aid in assets_with_obj
+        and aid not in after.assets
+        and before.assets[aid].parent is None
     )
     narrowed_list: list[tuple[str, str, str]] = []
     for exc in before.exceptions.values():

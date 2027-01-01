@@ -12,6 +12,8 @@ import re
 import sys
 from typing import NoReturn
 
+import yaml
+
 from cardhouse.csvimport import CsvImportError, import_csv, parse_map_arg
 from cardhouse.findings import LEVEL_ORDER, Analysis, analyse
 from cardhouse.model import RegisterError, _walk_register_dir, load, load_exceptions
@@ -295,8 +297,23 @@ def _build_parser() -> _CardhouseParser:
     p_explain.add_argument("-o", "--output", metavar="FILE", help="Write output to FILE (UTF-8).")
 
     # import-csv
-    p_csv = sub.add_parser("import-csv", help="Convert a CSV export into exceptions YAML.")
+    p_csv = sub.add_parser(
+        "import-csv", help="Convert a CSV export into a draft register or exceptions YAML."
+    )
     p_csv.add_argument("file", metavar="FILE", help="Input CSV file.")
+    p_csv.add_argument(
+        "--register",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Existing register file or directory to match ids against (repeatable).",
+    )
+    p_csv.add_argument(
+        "--dates",
+        choices=("dmy", "mdy"),
+        default=None,
+        help="Day/month order for numeric dates when ambiguous (dmy or mdy).",
+    )
     p_csv.add_argument(
         "--map",
         action="append",
@@ -403,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "import-csv":
-            _check_output_not_input(args.output, [args.file])
+            _check_output_not_input(args.output, [args.file, *args.register])
             if args.output is not None and Path(args.output).exists() and not args.force:
                 _err(f"refusing to overwrite existing file {args.output} (use --force to overwrite)")
                 return 2
@@ -419,20 +436,56 @@ def main(argv: list[str] | None = None) -> int:
             if map_problems:
                 _err_many(map_problems)
                 return 2
+            reg = load(args.register) if args.register else None
             used_map: dict[str, str] = {}
             ignored_cols: list[str] = []
+            notes: list[str] = []
             yaml_out = import_csv(
                 args.file,
                 column_map=col_map,
                 mapping_out=used_map,
                 ignored_out=ignored_cols,
+                register=reg,
+                date_order=args.dates,
+                notes_out=notes,
             )
             _write_output(yaml_out, args.output)
             for field, column in used_map.items():
                 _err(f"mapped {field} <- {column!r}")
             for column in ignored_cols:
                 _err(f"ignored column {column!r}")
-            _err("note: control and asset ids were not validated against a register")
+            lookalike_shown = 0
+            lookalike_skipped = 0
+            for note in notes:
+                if note.endswith("if they are one, use one name in the spreadsheet"):
+                    if lookalike_shown < 10:
+                        _err(f"note: {note}")
+                        lookalike_shown += 1
+                    else:
+                        lookalike_skipped += 1
+                else:
+                    _err(f"note: {note}")
+            if lookalike_skipped:
+                _err(f"note: and {lookalike_skipped} more look-alike name pairs")
+            parsed_doc = yaml.safe_load(yaml_out) or {}
+            n_excs = len(parsed_doc.get("exceptions") or ())
+            if reg is None:
+                n_assets = len(parsed_doc.get("assets") or ())
+                n_ctrls = len(parsed_doc.get("controls") or ())
+                n_objs = len(parsed_doc.get("objectives") or ())
+                sys_w = "system" if n_assets == 1 else "systems"
+                ctrl_w = "control" if n_ctrls == 1 else "controls"
+                obj_w = "protection" if n_objs == 1 else "protections"
+                exc_w = "exception" if n_excs == 1 else "exceptions"
+                _err(
+                    f"drafted {n_assets} {sys_w}, {n_ctrls} {ctrl_w}, "
+                    f"{n_objs} {obj_w} from {n_excs} {exc_w}"
+                )
+                if args.output is not None:
+                    _err(f"next: cardhouse check {args.output}")
+            else:
+                exc_w = "exception" if n_excs == 1 else "exceptions"
+                _err(f"imported {n_excs} {exc_w}")
             return 0
 
         _err(f"unknown command {args.command!r}")

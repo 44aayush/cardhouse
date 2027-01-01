@@ -32,6 +32,7 @@ assets:
   - id: payroll-db
     title: Payroll database        # optional
     groups: [payroll, prod]        # optional
+    accounts: [vendor, batch]      # optional, accounts that exceptions may name
 controls:
   - id: C-VPN
     title: Reachable only over the staff VPN
@@ -53,6 +54,7 @@ exceptions:
     title: No MFA on payroll
     waives: [C-MFA]                # one id or a list
     scope: [payroll]               # asset ids or groups, or ["*"]; required
+    accounts: [vendor]             # optional, one or a list; default every account
     compensated_by: C-VPN          # expression; leave out for an openly accepted risk
     owner: Finance IT              # optional
     approver: CISO                 # optional
@@ -63,6 +65,8 @@ exceptions:
 ```
 
 An asset id and a group may not share a name. An exception's scope must match at least one asset. A waived control that does not apply to some asset in scope is ignored for that asset; if it applies to none of them that is an error.
+
+An account that an exception names must be declared by every asset in its scope to which a control it waives applies. This is strict on purpose: with a misspelled account, two exceptions that undermine each other would look unrelated.
 
 **Expressions.** A string is a control on the asset being evaluated. `C-WAF@gateway` is that control on another named asset. A list means all. `{all: [...]}`, `{any: [...]}`, `{at_least: 2, of: [...]}` nest freely. Empty lists are errors, and at_least must be between 1 and the number of items.
 
@@ -97,6 +101,21 @@ All operators are monotone (expressions have no negation), so both fixpoints exi
 Each not-solid verdict carries reasons: for each control in the compensation that is not direct, why: not applied to this asset, failed, planned, not yet started, retired on a date, or waived by a named exception.
 
 **Objective verdicts**, per asset it applies to: held (requires satisfied by direct), leaning (by effective only), lost (not by effective). Lost ones also carry on_paper: true when the greatest fixpoint says it is held.
+
+## Accounts
+
+An exception covers every account on its assets unless it names some. The rules above work on pairs *(control, asset)* and do not change. Instead, the register is expanded before it is evaluated:
+
+- Each account *v* that an exception names on asset *a* becomes a place of its own, written `v@a`. The plain id `a` then stands for every account that no exception names.
+- A control that applies to *a* applies to all its places. An exception without `accounts` covers all of them, an exception with `accounts` only the places of those accounts.
+- A plain reference stays with the same account. `C@a` in an exception or objective about another asset means every place of *a*, because the register does not say which account is used there. If *a* is the only asset the exception or objective is about, `C@a` is the same as `C`.
+- An objective is evaluated on `v@a` as well as on `a` only if an exception naming *v* on *a* waives a control the objective depends on there, directly or through the compensations of other exceptions on *a*. Otherwise the answer would be the same, and the report would only repeat itself. Reports call `a` "all other accounts" where some are listed apart.
+
+Each place has its own verdict, breaking sets and repair sets. That is why a risk accepted for one account does not hide that everybody else has lost the same protection.
+
+`propose` and `diff` expand both versions with the accounts named in either, so that they compare like with like. An exception that covered everybody and now names accounts is listed as narrowed.
+
+When a joint loss or a circle involves two or more exceptions that name no account, the report says that they are read as covering everybody and how to change that.
 
 ## Who broke it, and how to repair it
 
@@ -136,6 +155,22 @@ Verdicts change only on event dates: approved, the day after expires, closed, co
 
 Deleting is not closing. `diff` fails when an exception that was open on as_of is missing from the new version, when its approval date was moved into the future without it ever being closed, and when an asset that had an objective is missing. If an exception is still there but no longer covers an asset or control it covered before, that is listed without failing: the record that remains says who claims the control is back. A restored objective that will be lost again within the horizon says when.
 
+## Import from a spreadsheet
+
+`import-csv` reads a CSV export and writes a register. It finds the header below title lines, accepts names in place of ids, and understands the usual ways to write a date. Two rules decide the rest: whatever it had to interpret is listed as a note, on stderr and at the top of the file, and dates, systems and accounts that can be read in two ways are errors that say what to type. A column that is not used is listed too. If no column was recognised as compensating controls or as an expiry date but one looks like it, that is an error, because without it every exception would look like an openly accepted risk or one without end.
+
+**Dates.** ISO dates and dates with a month name need no help. For 10/02/2026 the order comes from `--dates`, else from a header such as "Approved (dd/mm/yyyy)", else from the file itself: one date such as 25/02/2026 settles it for all. A file that proves both orders is an error, and so is one that proves neither.
+
+**Names.** catalogue.py lists common controls with the phrases people use for them, so that "2FA" in one row and "Multi-factor authentication" in another are the same control. This matters: two names for one control would hide a circle. A phrase inside a longer text also counts, with a note that repeats the words it did not understand; the control is then linked, so check those notes. "MFA for VPN users" sets aside MFA only. When a file has both control names and control codes, the names link the rows and the codes are understood in compensations. In a compensation it does not count when the text says the control is missing, partial or still to come: "MFA planned for Q3" and "VPN (decommissioned)" become controls of their own with status planned, and so does "?". A column such as "Compensating control status" is read as well: anything but "implemented", "in place" and the like makes the safeguard planned. "None", "n/a", "not required" and "risk accepted by ..." mean that no safeguard is claimed. If such a text names another control than the one set aside, that is an error, because it may describe a safeguard after all. Other names become controls and assets of their own, and names that look alike but were kept apart are listed.
+
+**Status.** Rows that were rejected or withdrawn, that still wait for approval, or that are closed without a closing date are left out, each with a note. Several rows with one id that differ only in the system are one exception.
+
+**Accounts and systems.** "All servers" or "global" means every system, and "all users" every account. "Employees" and other words for everybody mean every account too. Words that name nothing, such as "various", "multiple systems" or "see attachment", are errors. "A / B" and "A and B" are split when one of the names occurs elsewhere in the file, and are otherwise kept as one system, with a note.
+
+**Draft register.** Without `--register` the result is complete. Each control applies to the assets on which it is waived or leaned on, and is assumed to be in force. For each waived control there is one objective, which requires just that control on the assets where it was waived. Since a compensated control counts as effective, this says no more than the exceptions themselves promise: the control or its agreed substitute is there. It is enough to find joint losses and circles, but not protections that need several independent controls. Those have to be added by hand.
+
+**With `--register`** the result holds only exceptions. Every name must match an id, a title or a catalogue control in that register, and the result is validated against it.
+
 ## Findings
 
 | code | level | meaning |
@@ -157,6 +192,6 @@ Exit codes: 0 nothing at or above --fail-on (default error), 1 findings, 2 bad i
 
 ## Modules
 
-model.py (dataclasses, loading, validation, expressions), engine.py (state at a date, fixpoints, verdicts, blame, load), timeline.py (events, timeline, compare), findings.py, report.py (text, markdown, html, json), cli.py, csvimport.py, examples/.
+model.py (dataclasses, loading, validation, expressions), engine.py (state at a date, fixpoints, verdicts, blame, load), timeline.py (events, timeline, compare), findings.py, report.py (text, markdown, html, json), cli.py, csvimport.py, catalogue.py (common controls and their names), examples/.
 
 Python 3.11+, PyYAML the only dependency.

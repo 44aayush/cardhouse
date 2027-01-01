@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 import json
 from pathlib import Path
@@ -21,7 +22,7 @@ _VALID_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
 _TOP_KEYS = frozenset({"version", "assets", "controls", "objectives", "exceptions"})
 _EXC_FILE_KEYS = frozenset({"version", "exceptions"})
-_ASSET_KEYS = frozenset({"id", "title", "groups"})
+_ASSET_KEYS = frozenset({"id", "title", "groups", "accounts"})
 _CONTROL_KEYS = frozenset(
     {"id", "title", "applies_to", "status", "from", "until", "verified", "verify_every_days"}
 )
@@ -39,6 +40,7 @@ _EXC_KEYS = frozenset(
         "expires",
         "closed",
         "ticket",
+        "accounts",
     }
 )
 
@@ -77,6 +79,8 @@ class Asset:
     id: str
     title: str = ""
     groups: tuple[str, ...] = ()
+    accounts: tuple[str, ...] = ()
+    parent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,7 @@ class Exc:
     expires: date | None = None
     closed: date | None = None
     ticket: str = ""
+    accounts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,11 +135,18 @@ class Register:
     controls: dict[str, Control]
     objectives: dict[str, Objective]
     exceptions: dict[str, Exc]
+    base: Register | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def raw(self) -> Register:
+        """Return the unexpanded register as written."""
+        return self if self.base is None else self.base
 
     def with_exceptions(self, extra: Iterable[Exc]) -> Register:
         """Return a new Register with extra exceptions added, rejecting id clashes."""
+        raw_reg = self.raw
         problems: list[str] = []
-        merged = dict(self.exceptions)
+        merged = dict(raw_reg.exceptions)
         for exc in extra:
             if exc.id in merged:
                 problems.append(f"duplicate exception id {_safe_repr(exc.id)}")
@@ -142,12 +154,13 @@ class Register:
                 merged[exc.id] = exc
         if problems:
             raise RegisterError(problems)
-        return Register(
-            assets=dict(self.assets),
-            controls=dict(self.controls),
-            objectives=dict(self.objectives),
+        new_raw = Register(
+            assets=dict(raw_reg.assets),
+            controls=dict(raw_reg.controls),
+            objectives=dict(raw_reg.objectives),
             exceptions=merged,
         )
+        return _expand(new_raw)
 
 
 def _has_surrogate(value: str) -> bool:
@@ -743,6 +756,49 @@ def _parse_exception_item(
                     f"{item_ctx}: waived control {_safe_repr(ctrl_id)} applies to none of the assets in scope"
                 )
 
+    accounts: tuple[str, ...] = ()
+    accounts_bad = False
+    if "accounts" in item:
+        acc_raw = item["accounts"]
+        acc_list: list[str] = []
+        if isinstance(acc_raw, str):
+            if _has_surrogate(acc_raw):
+                problems.append(
+                    f"{item_ctx}.accounts: string contains invalid surrogate character"
+                )
+                accounts_bad = True
+            else:
+                acc_list = [acc_raw]
+        else:
+            parsed_acc = _parse_str_list(
+                acc_raw, f"{item_ctx}.accounts", problems, non_empty=True
+            )
+            if parsed_acc is None:
+                accounts_bad = True
+            else:
+                acc_list = parsed_acc
+
+        valid_acc: list[str] = []
+        for acc in acc_list:
+            if not _is_valid_id(acc):
+                problems.append(f"{item_ctx}.accounts: invalid account name {_safe_repr(acc)}")
+                accounts_bad = True
+            else:
+                valid_acc.append(acc)
+        accounts = _dedup_preserve(valid_acc)
+
+    if waives and scope and accounts:
+        covered_assets = [
+            a for a in scope if any(a in controls[c].applies_to for c in waives)
+        ]
+        for acc in accounts:
+            lacking = [a for a in covered_assets if acc not in assets[a].accounts]
+            if lacking:
+                problems.append(
+                    f"{item_ctx}.accounts: account {_safe_repr(acc)} is not declared on "
+                    f"{', '.join(lacking)} (add it to that asset's accounts)"
+                )
+
     comp: Expr | None = None
     if "compensated_by" in item:
         eval_assets = (
@@ -779,7 +835,7 @@ def _parse_exception_item(
         if closed is not None and closed < approved:
             problems.append(f"{item_ctx}: closed ({closed}) is before approved ({approved})")
 
-    if approved is None or not _is_valid_id(raw_id) or not waives or not scope:
+    if approved is None or not _is_valid_id(raw_id) or not waives or not scope or accounts_bad:
         return None
 
     return Exc(
@@ -794,7 +850,238 @@ def _parse_exception_item(
         expires=expires,
         closed=closed,
         ticket=ticket,
+        accounts=accounts,
     )
+
+
+def _rewrite_expr(
+    expr: Expr,
+    named_places: Mapping[str, Sequence[str]],
+    only_asset: str | None,
+) -> Expr:
+    """Iteratively rewrite explicit Ref(c, a) nodes for assets with named places."""
+    work: list[tuple[str, Any]] = [("visit", expr)]
+    results: list[Expr] = []
+
+    while work:
+        op, payload = work.pop()
+        if op == "visit":
+            node: Expr = payload
+            if isinstance(node, Ref):
+                if node.asset is not None:
+                    places = named_places.get(node.asset, ())
+                    if places:
+                        if only_asset == node.asset:
+                            results.append(Ref(control=node.control, asset=None))
+                            continue
+                        items = (
+                            Ref(control=node.control, asset=node.asset),
+                            *(
+                                Ref(control=node.control, asset=f"{v}@{node.asset}")
+                                for v in places
+                            ),
+                        )
+                        results.append(AtLeast(n=len(items), items=items))
+                        continue
+                results.append(node)
+            else:
+                work.append(("build", node))
+                for child in reversed(node.items):
+                    work.append(("visit", child))
+        else:
+            orig: AtLeast = payload
+            count = len(orig.items)
+            new_items = tuple(results[-count:])
+            del results[-count:]
+            if all(new is old for new, old in zip(new_items, orig.items)):
+                results.append(orig)
+            else:
+                results.append(AtLeast(n=orig.n, items=new_items))
+
+    return results[0]
+
+
+def _same_account_controls(expr: Expr | None, assets: Sequence[str], asset: str) -> set[str]:
+    """Controls that expr, used on assets, looks up on asset for the same account."""
+    if expr is None:
+        return set()
+    only_here = set(assets) == {asset}
+    return {r.control for r in refs(expr) if r.asset is None or (only_here and r.asset == asset)}
+
+
+def stands_for_other_accounts(register: Register, places: Sequence[str], asset: str) -> bool:
+    """True if some accounts of asset are listed apart in places, so asset means all the others."""
+    return any(p in register.assets and register.assets[p].parent == asset for p in places)
+
+
+def _expand(raw: Register, others: Sequence[Register] = ()) -> Register:
+    """Expand account-level exceptions into per-account places on assets."""
+    raw = raw.raw
+    other_raws = [o.raw for o in others]
+    all_regs = [raw, *other_raws]
+    all_excs = [exc for reg in all_regs for exc in reg.exceptions.values()]
+
+    named_places: dict[str, list[str]] = {aid: [] for aid in raw.assets}
+    seen_places: dict[str, set[str]] = {aid: set() for aid in raw.assets}
+    for reg_src in all_regs:
+        for exc in reg_src.exceptions.values():
+            if not exc.accounts:
+                continue
+            for aid in exc.scope:
+                if aid not in named_places:
+                    continue
+                if not any(
+                    c in reg_src.controls and aid in reg_src.controls[c].applies_to
+                    for c in exc.waives
+                ):
+                    continue
+                for acc in exc.accounts:
+                    if acc not in seen_places[aid]:
+                        seen_places[aid].add(acc)
+                        named_places[aid].append(acc)
+
+    if not any(named_places.values()):
+        return raw
+
+    new_assets: dict[str, Asset] = {}
+    for aid, asset in raw.assets.items():
+        new_assets[aid] = asset
+        base_title = asset.title or asset.id
+        for v in named_places[aid]:
+            place_id = f"{v}@{aid}"
+            new_assets[place_id] = Asset(
+                id=place_id,
+                title=f"{base_title}, account {v}",
+                groups=asset.groups,
+                parent=aid,
+            )
+
+    new_controls: dict[str, Control] = {}
+    for cid, ctrl in raw.controls.items():
+        expanded_applies: set[str] = set()
+        for aid in ctrl.applies_to:
+            expanded_applies.add(aid)
+            for v in named_places.get(aid, ()):
+                expanded_applies.add(f"{v}@{aid}")
+        new_controls[cid] = Control(
+            id=ctrl.id,
+            title=ctrl.title,
+            applies_to=frozenset(expanded_applies),
+            status=ctrl.status,
+            start=ctrl.start,
+            until=ctrl.until,
+            verified=ctrl.verified,
+            verify_every_days=ctrl.verify_every_days,
+        )
+
+    new_exceptions: dict[str, Exc] = {}
+    for eid, exc in raw.exceptions.items():
+        new_scope: list[str] = []
+        if not exc.accounts:
+            for aid in exc.scope:
+                new_scope.append(aid)
+                for v in named_places.get(aid, ()):
+                    new_scope.append(f"{v}@{aid}")
+        else:
+            for aid in exc.scope:
+                places_for_a = named_places.get(aid, ())
+                has_waived = any(
+                    c in raw.controls and aid in raw.controls[c].applies_to
+                    for c in exc.waives
+                )
+                asset_declared = raw.assets[aid].accounts if aid in raw.assets else ()
+                if not has_waived and not any(v in asset_declared for v in exc.accounts):
+                    new_scope.append(aid)
+                else:
+                    added_place = False
+                    for v in exc.accounts:
+                        if v in places_for_a and (has_waived or v in asset_declared):
+                            new_scope.append(f"{v}@{aid}")
+                            added_place = True
+                    if not added_place:
+                        new_scope.append(aid)
+
+        raw_scope_set = set(exc.scope)
+        only_asset = exc.scope[0] if len(raw_scope_set) == 1 and exc.scope else None
+        new_comp = (
+            _rewrite_expr(exc.compensated_by, named_places, only_asset)
+            if exc.compensated_by is not None
+            else None
+        )
+        new_exceptions[eid] = Exc(
+            id=exc.id,
+            title=exc.title,
+            waives=exc.waives,
+            scope=_dedup_preserve(new_scope),
+            compensated_by=new_comp,
+            owner=exc.owner,
+            approver=exc.approver,
+            approved=exc.approved,
+            expires=exc.expires,
+            closed=exc.closed,
+            ticket=exc.ticket,
+            accounts=exc.accounts,
+        )
+
+    # Which controls lead on to which, for one asset and staying on the same account. References to
+    # another asset read the same from every account here, so they cannot tell accounts apart.
+    leads_to: dict[str, dict[str, set[str]]] = {aid: {} for aid, vs in named_places.items() if vs}
+    named_by_control: dict[str, dict[str, set[str]]] = {aid: {} for aid in leads_to}
+    for exc in all_excs:
+        for aid in exc.scope:
+            if aid not in leads_to:
+                continue
+            onward = _same_account_controls(exc.compensated_by, exc.scope, aid)
+            for c in exc.waives:
+                leads_to[aid].setdefault(c, set()).update(onward)
+                named_by_control[aid].setdefault(c, set()).update(exc.accounts)
+
+    new_objectives: dict[str, Objective] = {}
+    for oid, obj in raw.objectives.items():
+        versions = [obj, *(o.objectives[oid] for o in other_raws if oid in o.objectives)]
+        new_obj_assets: list[str] = []
+        for aid in obj.assets:
+            new_obj_assets.append(aid)
+            if aid not in leads_to:
+                continue
+            cone: set[str] = set()
+            for version in versions:
+                cone |= _same_account_controls(version.requires, version.assets, aid)
+            q = deque(cone)
+            while q:
+                for c in leads_to[aid].get(q.popleft(), ()):
+                    if c not in cone:
+                        cone.add(c)
+                        q.append(c)
+            split = {v for c in cone for v in named_by_control[aid].get(c, ())}
+            new_obj_assets.extend(f"{v}@{aid}" for v in named_places[aid] if v in split)
+
+        raw_obj_set = set(obj.assets)
+        obj_only_asset = obj.assets[0] if len(raw_obj_set) == 1 and obj.assets else None
+        new_req = _rewrite_expr(obj.requires, named_places, obj_only_asset)
+        new_objectives[oid] = Objective(
+            id=obj.id,
+            title=obj.title,
+            assets=_dedup_preserve(new_obj_assets),
+            requires=new_req,
+            severity=obj.severity,
+            refs=obj.refs,
+        )
+
+    return Register(
+        assets=new_assets,
+        controls=new_controls,
+        objectives=new_objectives,
+        exceptions=new_exceptions,
+        base=raw,
+    )
+
+
+def align(before: Register, after: Register) -> tuple[Register, Register]:
+    """Align two registers so both share the same account places for existing assets."""
+    b_raw = before.raw
+    a_raw = after.raw
+    return _expand(b_raw, [a_raw]), _expand(a_raw, [b_raw])
 
 
 def parse(docs: Sequence[tuple[str, object]]) -> Register:
@@ -867,7 +1154,32 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
                             valid_g.append(g)
                     parsed_groups = _dedup_preserve(valid_g)
 
-            assets[raw_id] = Asset(id=raw_id, title=title, groups=parsed_groups)
+            parsed_accounts: tuple[str, ...] = ()
+            if "accounts" in item:
+                acc_list = _parse_str_list(item["accounts"], f"{item_ctx}.accounts", problems)
+                if acc_list is not None:
+                    valid_acc: list[str] = []
+                    seen_acc: set[str] = set()
+                    for acc in acc_list:
+                        if not _is_valid_id(acc):
+                            problems.append(
+                                f"{item_ctx}.accounts: invalid account name {_safe_repr(acc)}"
+                            )
+                        elif acc in seen_acc:
+                            problems.append(
+                                f"{item_ctx}.accounts: duplicate account {_safe_repr(acc)}"
+                            )
+                        else:
+                            seen_acc.add(acc)
+                            valid_acc.append(acc)
+                    parsed_accounts = tuple(valid_acc)
+
+            assets[raw_id] = Asset(
+                id=raw_id,
+                title=title,
+                groups=parsed_groups,
+                accounts=parsed_accounts,
+            )
             asset_sources[raw_id] = name
             for g in parsed_groups:
                 groups.setdefault(g, []).append(raw_id)
@@ -1084,12 +1396,13 @@ def parse(docs: Sequence[tuple[str, object]]) -> Register:
     if problems:
         raise RegisterError(problems)
 
-    return Register(
+    raw = Register(
         assets=assets,
         controls=controls,
         objectives=objectives,
         exceptions=exceptions,
     )
+    return _expand(raw)
 
 
 def _walk_register_dir(root: Path, problems: list[str] | None = None) -> list[Path]:
@@ -1183,8 +1496,12 @@ def load_exceptions(path: str | Path, register: Register) -> list[Exc]:
     if err is not None:
         raise RegisterError([err])
 
+    return parse_exceptions(data, str(p), register)
+
+
+def parse_exceptions(data: object, name: str, register: Register) -> list[Exc]:
+    """Validate an exceptions-only document against register."""
     problems: list[str] = []
-    name = str(p)
     if not isinstance(data, Mapping):
         raise RegisterError([f"{name}: top-level document must be a mapping, got {type(data).__name__}"])
 
@@ -1203,8 +1520,9 @@ def load_exceptions(path: str | Path, register: Register) -> list[Exc]:
         problems.append(f"{name}.exceptions: expected list, got {type(raw_excs).__name__}")
         raise RegisterError(problems)
 
+    raw = register.raw
     groups: dict[str, list[str]] = {}
-    for asset in register.assets.values():
+    for asset in raw.assets.values():
         for g in asset.groups:
             groups.setdefault(g, []).append(asset.id)
 
@@ -1214,9 +1532,9 @@ def load_exceptions(path: str | Path, register: Register) -> list[Exc]:
         exc = _parse_exception_item(
             item,
             f"{name}: exceptions[{i}]",
-            register.assets,
+            raw.assets,
             groups,
-            register.controls,
+            raw.controls,
             seen_ids,
             problems,
         )

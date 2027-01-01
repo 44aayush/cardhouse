@@ -24,7 +24,7 @@ from cardhouse.engine import (
     objective_verdicts,
     support,
 )
-from cardhouse.model import Exc, Register, holds, refs, render
+from cardhouse.model import Exc, Register, holds, refs, render, stands_for_other_accounts
 from cardhouse.timeline import Change, _clamp_end, event_dates, given_up_by, timeline
 
 LEVEL_ORDER: dict[str, int] = {"error": 0, "warning": 1, "note": 2}
@@ -72,6 +72,25 @@ def _obj_label(register: Register, obj_id: str) -> str:
 def _asset_label(register: Register, asset_id: str) -> str:
     asset = register.assets.get(asset_id)
     return _label(asset.title, asset_id) if asset is not None else asset_id
+
+
+def _obj_on_asset(register: Register, obj_id: str, asset_id: str) -> str:
+    """'Protection (O-1) on Payroll database, all other accounts (payroll-db)'."""
+    asset = register.assets[asset_id]
+    title = asset.title
+    if stands_for_other_accounts(register, register.objectives[obj_id].assets, asset_id):
+        title = f"{title or asset_id}, all other accounts"
+    return f"{_obj_label(register, obj_id)} on {_label(title, asset_id)}"
+
+
+def _pair_name(register: Register, pair: Pair, asset_id: str) -> str:
+    """Short name of a control: C-MFA here, C-WAF@gateway elsewhere, in words for one account."""
+    ctrl_id, place = pair
+    if place == asset_id:
+        return ctrl_id
+    if register.assets[place].parent is not None:
+        return f"{ctrl_id} on {register.assets[place].title}"
+    return f"{ctrl_id}@{place}"
 
 
 def _ctrl_label(register: Register, ctrl_id: str) -> str:
@@ -304,7 +323,7 @@ def analyse(
             who = ", ".join(_exc_label(register, eid) for eid in given_up)
             other_sets = tuple(g for g in b.breaking if not (len(g) == 1 and g[0] in given_up))
             msg = (
-                f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                f"{_obj_on_asset(register, ov.objective, ov.asset)} "
                 f"is given up knowingly by {who}."
             )
             if other_sets:
@@ -347,7 +366,7 @@ def analyse(
             if b.baseline_lost:
                 missing_text = "; ".join(format_reason(register, r) for r in ov.missing)
                 msg = (
-                    f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                    f"{_obj_on_asset(register, ov.objective, ov.asset)} "
                     f"is lost: {missing_text}."
                 )
             elif expired_acceptances:
@@ -357,17 +376,17 @@ def analyse(
                     if e.expires is not None
                 )
                 msg = (
-                    f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                    f"{_obj_on_asset(register, ov.objective, ov.asset)} "
                     f"is lost ({ended})."
                 )
             elif b.joint:
                 msg = (
-                    f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                    f"{_obj_on_asset(register, ov.objective, ov.asset)} "
                     f"is lost when open exceptions are taken together."
                 )
             else:
                 msg = (
-                    f"{_obj_label(register, ov.objective)} on {_asset_label(register, ov.asset)} "
+                    f"{_obj_on_asset(register, ov.objective, ov.asset)} "
                     f"is lost."
                 )
             findings.append(
@@ -585,12 +604,12 @@ def analyse(
             if given_up:
                 who = ", ".join(_exc_label(register, eid) for eid in given_up)
                 msg = (
-                    f"{_obj_label(register, obj_id)} on {_asset_label(register, asset_id)} "
+                    f"{_obj_on_asset(register, obj_id, asset_id)} "
                     f"will be given up knowingly on {ch.date.isoformat()} by {who} ({causes})."
                 )
             else:
                 msg = (
-                    f"{_obj_label(register, obj_id)} on {_asset_label(register, asset_id)} "
+                    f"{_obj_on_asset(register, obj_id, asset_id)} "
                     f"will be lost on {ch.date.isoformat()} ({causes})."
                 )
             findings.append(
@@ -619,8 +638,7 @@ def analyse(
     signed: dict[tuple[str, str], date] = {}
     for f in findings:
         if f.code == "CH009":
-            obj_id, asset_id = f.subject.split("@")
-            signed[(obj_id, asset_id)] = as_of
+            signed[(f.detail["objective"], f.detail["asset"])] = as_of
         elif f.code == "CH007" and f.detail["given_up_by"]:
             signed[(f.detail["objective"], f.detail["asset"])] = f.detail["date"]
     future_events = event_dates(
@@ -648,7 +666,7 @@ def analyse(
                     level="warning",
                     subject=f"{obj_id}@{asset_id}",
                     message=(
-                        f"{_obj_label(register, obj_id)} on {_asset_label(register, asset_id)} is lost "
+                        f"{_obj_on_asset(register, obj_id, asset_id)} is lost "
                         f"from {dt.isoformat()} with nobody accepting it any more ({'; '.join(events)})."
                     ),
                     detail={
@@ -691,18 +709,17 @@ def analyse(
         supports[(ov.objective, ov.asset)] = sup
         obj = register.objectives[ov.objective]
         standing_str = ", ".join(
-            p[0] if p[1] == ov.asset else f"{p[0]}@{p[1]}" for p in sup.standing
+            _pair_name(register, p, ov.asset) for p in sup.standing
         )
-        obj_str = _obj_label(register, ov.objective)
-        asset_str = _asset_label(register, ov.asset)
+        place_str = _obj_on_asset(register, ov.objective, ov.asset)
         if sup.double_counted:
             dc_str = ", ".join(
-                p[0] if p[1] == ov.asset else f"{p[0]}@{p[1]}" for p in sup.double_counted
+                _pair_name(register, p, ov.asset) for p in sup.double_counted
             )
             verb = "counted twice" if sup.certain else "may be counted twice"
-            msg = f"{obj_str} on {asset_str} still holds, but only through {standing_str} ({dc_str} {verb})."
+            msg = f"{place_str} still holds, but only through {standing_str} ({dc_str} {verb})."
         else:
-            msg = f"{obj_str} on {asset_str} still holds, but only through {standing_str}."
+            msg = f"{place_str} still holds, but only through {standing_str}."
         findings.append(
             Finding(
                 code="CH010",
